@@ -24,6 +24,7 @@ version = { attr = "adas_mt.__version__" }
 
 [tool.setuptools.package-data]
 adas_mt = ["cfg/*.yaml"]
+sparc = ["cfg/*.yaml"]
 
 [tool.setuptools.packages.find]
 include = ["adas_mt*", "sparc*", "sign_classifier*"]

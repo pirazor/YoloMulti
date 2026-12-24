@@ -24,13 +24,15 @@ from typing import Dict, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
-from sparc.data.schema import SCHEMA_VERSION, LabelMask, Sample
+from sparc.data.schema import LICENCES, SCHEMA_VERSION, LabelMask, Sample
 
 LOG = logging.getLogger("sparc.convert")
 
 
 def image_size(path: str | Path) -> Optional[Tuple[int, int]]:
     """(h, w) from the image header without decoding the pixels; None when unreadable."""
+    if not Path(path).is_file():
+        return None
     try:
         from PIL import Image
 
@@ -109,12 +111,19 @@ class Writer:
 
         Returns the Sample, or None when the image is missing (counted as a skipped frame)."""
         image = Path(image)
+        if not image.is_file():
+            self.stats.skip_frame("image missing")
+            return None
         if hw is None:
             hw = image_size(image)
             if hw is None:
                 self.stats.skip_frame("image unreadable")
                 return None
         split_dir = self.dst / split
+        # Preserve identifiers such as frame.001 and reject duplicates before touching the image.
+        sample_file = split_dir / "samples" / (stem + ".npz")
+        if sample_file.exists():
+            raise FileExistsError(f"duplicate sample ID {split}/{stem}")
         img_dst = split_dir / "images" / (stem + image.suffix.lower())
         self._link(image, img_dst)
         rel_img = os.path.relpath(img_dst, split_dir / "samples")
@@ -122,18 +131,20 @@ class Writer:
         if da_mask is not None:
             p = split_dir / "masks" / "da" / f"{stem}.png"
             p.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(p), np.asarray(da_mask, dtype=np.uint8))
+            if not cv2.imwrite(str(p), np.asarray(da_mask, dtype=np.uint8)):
+                raise OSError(f"failed to write mask {p}")
             da_rel = os.path.relpath(p, split_dir / "samples")
             self.stats.da_masks += 1
         if lane_mask is not None:
             p = split_dir / "masks" / "ll" / f"{stem}.png"
             p.parent.mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(str(p), np.asarray(lane_mask, dtype=np.uint8))
+            if not cv2.imwrite(str(p), np.asarray(lane_mask, dtype=np.uint8)):
+                raise OSError(f"failed to write mask {p}")
             ll_rel = os.path.relpath(p, split_dir / "samples")
             self.stats.lane_masks += 1
         sample = Sample(image=rel_img, hw=hw, source=self.source, licence=self.licence, label_mask=label_mask,
                         da_mask=da_rel, lane_mask=ll_rel, **fields)
-        sample.save(split_dir / "samples" / stem)
+        sample.save(sample_file)
         self.stats.frames += 1
         self.stats.per_split[split] += 1
         self.stats.agents += len(sample.boxes2d)
@@ -158,7 +169,7 @@ def add_common_args(p, default_licence: str = "research") -> None:
     p.add_argument("--limit", type=int, default=None, help="stop after this many frames per split (first-run check)")
     p.add_argument("--copy", action="store_true", help="copy images instead of symlinking them")
     p.add_argument("--overwrite", action="store_true")
-    p.add_argument("--licence", default=default_licence, choices=("bsd", "research", "own"))
+    p.add_argument("--licence", default=default_licence, choices=LICENCES)
 
 
 def nominal_camera_args(p, hfov: float, height: float, horizon: Optional[float] = None) -> None:

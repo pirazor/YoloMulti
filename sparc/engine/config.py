@@ -31,6 +31,34 @@ class ModelCfg:
     bev: bool = False
     lane_aux: bool = True
     attn_mode: str = "grid_sample"
+    width: int = 256
+    local_elements: int = 0     # slots taken from the fine map within n_elements
+    element_priors: bool = False
+    image_lanes: bool = False
+    lane_fan: bool = False
+    shared_values: bool = False
+    merged_attention: bool = False
+    fixed_lane_refs: bool = False
+    cheap_fusion: bool = False
+    norm_mode: str = "auto"
+
+    def __post_init__(self):
+        if self.width < 8 or self.width % 8:
+            raise ValueError("model.width must be a positive multiple of eight")
+        if len(self.imgsz) != 2 or any(x < 32 or x % 32 for x in self.imgsz):
+            raise ValueError("model.imgsz must contain height and width divisible by 32")
+        if min(self.n_agents, self.n_lanes, self.n_elements, self.decoder_layers) < 1:
+            raise ValueError("All query counts and decoder_layers must be positive")
+        if not 0 <= self.local_elements < self.n_elements:
+            raise ValueError("local_elements must leave at least one global element")
+        h, w = self.imgsz
+        tokens = sum((h // stride) * (w // stride) for stride in (8, 16, 32))
+        if self.local_elements > (h // 8) * (w // 8) or max(self.n_agents, self.n_elements - self.local_elements) > tokens:
+            raise ValueError("Query count exceeds available spatial positions")
+        if self.lane_fan and not self.image_lanes:
+            raise ValueError('lane_fan requires image_lanes')
+        if self.norm_mode not in ("auto", "imagenet", "rgb"):
+            raise ValueError("norm_mode must be auto, imagenet or rgb")
 
 
 @dataclass
@@ -52,6 +80,7 @@ class DistillCfg:
     weight: float = 1.0
     affinity: float = 1.0
     dtype: str = "auto"
+    max_grad_ratio: Optional[float] = None
 
 
 @dataclass
@@ -79,6 +108,7 @@ class TrainCfg:
     val_every: int = 1             # validate every N epochs (0 = only after the last epoch); the last epoch always validates
     val_batch: Optional[int] = None
     min_score: float = 0.01
+    train_only: bool = False
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "TrainCfg":
@@ -133,8 +163,11 @@ class DataCfg:
             e["root"] = str(root if root.is_absolute() or root.exists() else (base / root))
             e.setdefault("split", split)
             return _strict(SourceCfg, e, "data source")
+        signs = d.get("signs")
+        if signs and not Path(signs).is_absolute() and not Path(signs).exists():
+            signs = str(base / signs)
         return cls(train=[src(e, "train") for e in d.get("train", [])], val=[src(e, "val") for e in d.get("val", [])],
-                   signs=d.get("signs"))
+                   signs=signs)
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

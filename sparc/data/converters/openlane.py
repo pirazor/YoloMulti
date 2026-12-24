@@ -32,13 +32,17 @@ Confirmed against the repository documentation (fetched 2026-10):
   that reproduces ``uv`` (median error <= 3 px), else the frame is skipped and counted (``convention undetermined``).
   The manifest records the conventions seen.
 
-Ego frame of the sample: the Waymo-axes camera frame shifted down to the ground, ``ego = (x, y, z + h)`` with the
-camera height ``h = -median(z)`` of the visible lane points nearer than 15 m (lanes lie on the ground; all points
-when none is that near; ``extrinsic[2, 3]`` for a frame without lanes, counted). The ego frame is therefore
-levelled: the camera pitch is estimated per frame from a plane fit through the lane points nearer than 40 m
-(``z = a + b x`` -> pitch = atan(b), height = -a) and removed, so the ego x axis is parallel to the road (roll is
-not removed); ``cam2ego = ground_cam2ego(h, pitch)``, so ``project_ego(points3d, K, cam2ego)`` reproduces ``uv``. ``K = intrinsic``,
-``calib = "measured"``.
+Calibration convention warning
+    Assumes ``extrinsic`` maps a Waymo-axes camera to the vehicle frame, including when the lane points
+    are encoded in OpenCV coordinates. As in the OpenLane evaluator, use the supplied z translation as
+    mount height and remove the horizontal translation. SPARC's origin is directly below the camera and
+    its axes are vehicle forward / left / up. The evaluator uses right / forward / up. Verify this
+    convention before converting a different release. The point reprojection test can identify the
+    coordinate encoding of a lane label, but cannot validate the extrinsic rotation or height.
+
+    Camera inputs come exclusively from calibration. Road grade remains in the transformed 3D targets.
+    Frames lacking a valid extrinsic are skipped, even when lane annotations are available. Reconvert
+    older caches before training or evaluating. The manifest records ``camera_source`` for this purpose.
 
 Lanes: only points with ``visibility`` 1 are kept (dropped ones counted), a lane with < 2 visible points is skipped;
 points are ordered near to far by ego x; ``points`` = ``uv``, ``points3d`` = ego metres. ``attribute`` -> order
@@ -63,8 +67,7 @@ import numpy as np
 
 from sparc.data.converters.base import ConvertStats, Writer, add_common_args, image_size
 from sparc.data.raster import draw_polylines, line_thickness
-from sparc.data.schema import (LANE_CONTINUITY, LANE_ORDER_UNLABELLED, LANE_TYPES, LabelMask, LaneInstance,
-                               ground_cam2ego)
+from sparc.data.schema import LANE_CONTINUITY, LANE_ORDER_UNLABELLED, LANE_TYPES, LabelMask, LaneInstance
 
 LOG = logging.getLogger("sparc.convert.openlane")
 
@@ -84,7 +87,7 @@ CATEGORY_MAP = {
 }
 CONVENTIONS = ("waymo", "opencv")
 CONVENTION_TOL_PX = 3.0
-NEAR_M = 15.0
+CAMERA_SOURCE = "openlane_extrinsic_v1"
 # OpenCV camera axes (x right, y down, z forward) -> Waymo-axes camera / ego axes (x forward, y left, z up)
 M_CV2EGO = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
 
@@ -94,6 +97,25 @@ def add_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--anno", default=None, help="annotation directory (default: <root>/lane3d_1000, else lane3d_300)")
     p.add_argument("--lane-px", type=float, default=8.0, help="lane line thickness at 1280 px width")
     add_common_args(p)
+
+
+def camera_to_ego(extrinsic) -> np.ndarray:
+    """Map OpenCV camera coordinates to the vehicle axes with the origin below the camera."""
+    try:
+        ext = np.asarray(extrinsic, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("invalid extrinsic") from exc
+    if ext.shape != (4, 4) or not np.isfinite(ext).all() or not np.allclose(ext[3], [0., 0., 0., 1.], atol=1e-6):
+        raise ValueError("invalid extrinsic")
+    rotation = ext[:3, :3]
+    if not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-4) or np.linalg.det(rotation) <= 0:
+        raise ValueError("invalid extrinsic rotation")
+    if ext[2, 3] <= 0:
+        raise ValueError("camera height not positive")
+    cam2ego = np.eye(4, dtype=np.float64)
+    cam2ego[:3, :3] = rotation @ M_CV2EGO
+    cam2ego[2, 3] = ext[2, 3]
+    return cam2ego
 
 
 def to_opencv(xyz: np.ndarray, convention: str) -> np.ndarray:
@@ -182,6 +204,14 @@ def lane_attrs(category: int, attribute: int, stats: ConvertStats) -> Tuple[int,
 def _frame(anno: dict, hw: Tuple[int, int], lane_px: float, stats: ConvertStats, conventions: Counter
            ) -> Optional[dict]:
     K = np.asarray(anno["intrinsic"], dtype=np.float64).reshape(3, 3)
+    if anno.get("extrinsic") is None:
+        stats.skip_frame("missing extrinsic")
+        return None
+    try:
+        cam2ego = camera_to_ego(anno["extrinsic"])
+    except ValueError as exc:
+        stats.skip_frame(str(exc))
+        return None
     raw: List[Tuple[np.ndarray, np.ndarray, int, int]] = []
     usable = []  # the lane_lines entries that parse, for the convention check
     for ln in anno.get("lane_lines", []):
@@ -200,49 +230,20 @@ def _frame(anno: dict, hw: Tuple[int, int], lane_px: float, stats: ConvertStats,
             stats.skip("lane < 2 visible points")
             continue
         raw.append((uv[keep], xyz[keep], int(ln.get("category", 0)), int(ln.get("attribute", 0))))
+    # Only the conversion of the targets depends on the lane label encoding.
+    lanes = []
     if raw:
         convention = detect_convention(usable, K)
         conventions[convention] += 1
-        p_ego = [to_opencv(xyz, convention) @ M_CV2EGO.T for _, xyz, _, _ in raw]  # camera-aligned, camera at origin
-        allp = np.concatenate(p_ego)
-        near = allp[allp[:, 0] < NEAR_M]
-        if len(near) == 0:
-            stats.skip("height from all points (none nearer than 15 m)")
-            near = allp
-        h = -float(np.median(near[:, 2]))
-    else:
-        ext = anno.get("extrinsic")
-        h = float(np.asarray(ext, dtype=np.float64).reshape(4, 4)[2, 3]) if ext is not None else float("nan")
-        if not np.isfinite(h):
-            stats.skip_frame("no lanes and no extrinsic height")
-            return None
-        stats.skip("height from extrinsic (frame without lanes)")
-        p_ego = []
-    # level the ego frame: fit z = a + b x through the lane points nearer than 40 m (the road is a plane there),
-    # pitch = atan(b) (> 0: the camera looks down), height = -a; rotate the points into the level frame
-    pitch = 0.0
-    if p_ego:
-        allp = np.concatenate(p_ego)
-        near = allp[allp[:, 0] < 40.0]
-        if len(near) >= 6 and np.ptp(near[:, 0]) > 5.0:
-            b, a = np.polyfit(near[:, 0], near[:, 2], 1)
-            if abs(b) < 0.2:  # < 11 deg; anything larger is not a camera pitch
-                pitch, h = float(np.arctan(b)), -float(a)
-    if not h > 0:
-        stats.skip_frame("camera height not positive")
-        return None
-    cp, sp = np.cos(pitch), np.sin(pitch)
-    R_level = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])  # rotates the fitted plane onto z = 0
-    lanes = []
-    for (uv, _, cat, attr), pe in zip(raw, p_ego):
-        ego = pe @ R_level.T + (0.0, 0.0, h)
-        o = np.argsort(ego[:, 0], kind="stable")  # near first
-        order, cont, ltype = lane_attrs(cat, attr, stats)
-        lanes.append(LaneInstance(uv[o], ego[o], order=order, continuity=cont, ltype=ltype))
+        for uv, xyz, cat, attr in raw:
+            ego = to_opencv(xyz, convention) @ cam2ego[:3, :3].T + cam2ego[:3, 3]
+            o = np.argsort(ego[:, 0], kind="stable")  # near first
+            order, cont, ltype = lane_attrs(cat, attr, stats)
+            lanes.append(LaneInstance(uv[o], ego[o], order=order, continuity=cont, ltype=ltype))
     mask = np.zeros(hw, np.uint8)
     draw_polylines(mask, [l.points for l in lanes], 1, line_thickness(hw, lane_px))
     lm = LabelMask(lane_geom=True, lane_3d=True, lane_order=True, lane_cont=True, lane_type=True, lane_mask=True)
-    return dict(label_mask=lm, lane_mask=mask, lanes=lanes, K=K, cam2ego=ground_cam2ego(h, pitch), calib="measured")
+    return dict(label_mask=lm, lane_mask=mask, lanes=lanes, K=K, cam2ego=cam2ego, calib="measured")
 
 
 def _anno_root(args) -> Path:
@@ -298,4 +299,4 @@ def convert(args: argparse.Namespace) -> ConvertStats:
             frame_in_clip[segment] += 1
             if w.add(split, f"{segment}__{js.stem}", img, hw=hw, clip_id=segment, frame_idx=idx, **fields) is not None:
                 count += 1
-    return w.finish({"xyz_convention": dict(conventions)})
+    return w.finish({"xyz_convention": dict(conventions), "camera_source": CAMERA_SOURCE})

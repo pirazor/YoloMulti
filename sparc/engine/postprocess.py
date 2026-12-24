@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from sparc.data.geometry import anchors_to_polyline
-from sparc.data.schema import LANE_X_ANCHORS
+from sparc.data.schema import EL_LIGHT, EL_SIGN, LANE_X_ANCHORS
 from sparc.nn.boxes import cxcywh_to_xyxy
 
 
@@ -25,6 +25,13 @@ def _to_native(xyxy_virtual: np.ndarray, A: np.ndarray, hw_native) -> np.ndarray
     out[:, [0, 2]] = out[:, [0, 2]].clip(0, w - 1)
     out[:, [1, 3]] = out[:, [1, 3]].clip(0, h - 1)
     return out
+
+
+def visible_segments(xy, visible):
+    """Contiguous near-to-far segments in a far-to-near row tensor."""
+    ids = np.flatnonzero(visible)
+    spans = np.split(ids, np.flatnonzero(np.diff(ids) != 1) + 1)
+    return [xy[indices[::-1]].astype(np.float32) for indices in spans if len(indices) >= 2]
 
 
 @torch.no_grad()
@@ -48,21 +55,38 @@ def postprocess(out: Dict[str, torch.Tensor], batch: Dict, min_score: float = 0.
         es, ec = out["el_logits"][b].sigmoid().max(-1)
         ek = es > min_score
         eb = cxcywh_to_xyxy(out["el_boxes"][b][ek]).cpu().numpy() * scale
+        labels = ec[ek]
+        attrs = out["el_attr_logits"][b][ek].argmax(-1)
+        signs = out["el_sign_logits"][b][ek]
+        sign_ids = signs.argmax(-1) if signs.shape[-1] else torch.full_like(labels, -1)
         elements = {"boxes": _to_native(eb, A, hw), "scores": es[ek].cpu().numpy(), "cls": ec[ek].cpu().numpy(),
-                    "attr": out["el_attr_logits"][b][ek].argmax(-1).cpu().numpy(),
-                    "sign": out["el_sign_logits"][b][ek].argmax(-1).cpu().numpy()}
-        # lanes: ego anchors -> native polyline
+                    "attr": attrs.masked_fill(labels != EL_LIGHT, -1).cpu().numpy(),
+                    "sign": sign_ids.masked_fill(labels != EL_SIGN, -1).cpu().numpy()}
+        if "el_proposals" in out:
+            initial = cxcywh_to_xyxy(out["el_proposals"][b]).float().cpu().numpy()
+            elements["proposals"] = _to_native(initial * scale, A, hw)
+        # Use visible image segments for 2D scoring. Keep the metric head for calibrated diagnostics.
         ex = out["lane_exist_logits"][b].sigmoid().cpu().numpy()
         ys, zs = out["lane_y"][b].cpu().numpy(), out["lane_z"][b].cpu().numpy()
         vis = out["lane_vis_logits"][b].sigmoid().cpu().numpy() > lane_vis
+        rows = out["rows"][b].float().cpu().numpy() if "rows" in out else None
+        if rows is not None:
+            inv = np.linalg.inv(A)
+            xy = (rows[..., :2] * [W, H]) @ inv[:2, :2].T + inv[:2, 2]
+            row_vis = out["rows"][b, ..., 2].sigmoid().cpu().numpy() > lane_vis
+            row_vis &= (xy[..., 0] >= 0) & (xy[..., 0] < hw[1]) & (xy[..., 1] >= 0) & (xy[..., 1] < hw[0])
         lanes = []
         for j in np.argsort(-ex):
             if ex[j] < lane_exist:
                 break
-            poly = anchors_to_polyline(ys[j], zs[j], vis[j], Kn, Tn, hw, LANE_X_ANCHORS)
+            if rows is None:
+                poly = anchors_to_polyline(ys[j], zs[j], vis[j], Kn, Tn, hw, LANE_X_ANCHORS)
+            else:
+                segments = visible_segments(xy[j], row_vis[j])
+                poly = max(segments, key=len) if segments else []
             if len(poly) < 2:
                 continue
-            lanes.append({"points": poly, "score": float(ex[j]), "y": ys[j], "z": zs[j], "vis": vis[j],
+            lanes.append({"points": poly, "segments": segments if rows is not None else [poly], "score": float(ex[j]), "y": ys[j], "z": zs[j], "vis": vis[j],
                           "order": int(out["lane_order_logits"][b, j].argmax()), "dir": int(out["lane_dir_logits"][b, j].argmax()),
                           "cont": int(out["lane_cont_logits"][b, j].argmax()), "type": int(out["lane_type_logits"][b, j].argmax())})
         res.append({"agents": agents, "elements": elements, "lanes": lanes, "meta": meta})

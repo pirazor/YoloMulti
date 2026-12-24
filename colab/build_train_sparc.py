@@ -4,12 +4,33 @@ Each cell is a (kind, source) pair. The data / training logic lives in the packa
 ``sparc.tools.viz``, ``python -m sparc ...``) where it is unit-tested; the notebook only wires it together.
 """
 import ast
+import base64
+import hashlib
+import io
+import zipfile
 import json
 import sys
 from pathlib import Path
 
-OUT = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name("train_sparc.ipynb"))
-COLAB_URL = "https://colab.research.google.com/github/pirazor/YoloMulti/blob/multitask/colab/train_sparc.ipynb"
+args = [a for a in sys.argv[1:] if a != "--embed-source"]
+OUT = Path(args[0]) if args else Path(__file__).with_name("train_sparc.ipynb")
+
+
+def snapshot():
+    """Deterministic, portable source for a notebook whose changes have not been published."""
+    root = Path(__file__).resolve().parents[1]
+    files = [root / "LICENSE"]
+    for package in ("adas_mt", "sparc"):
+        files.extend(p for p in (root / package).rglob("*") if p.is_file() and p.suffix in {".yaml", ".py"})
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(files):
+            entry = zipfile.ZipInfo(f.relative_to(root).as_posix())
+            z.writestr(entry, f.read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
+    return data.getvalue()
+
+
+embedded = snapshot() if "--embed-source" in sys.argv else None
 cells = []
 
 
@@ -25,17 +46,17 @@ def code(s, tags=None):
 md(f"""
 # SPARC stage A on a Colab A100
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)]({COLAB_URL})
+{("This portable notebook includes the matching Python source and configs." if embedded else "Use the matching checkout or build with --embed-source before uploading to Colab.")}
 
 Trains the SPARC network (`docs/sparc/plan.md`, stage A) on public datasets: road users, traffic lights (colour) and
-signs (fine class), lanes as 3D ego-frame polylines with order / direction / continuity / type, and the drivable
-area. Everything that matters is written to Google Drive, so a disconnected session resumes where it stopped.
+signs (fine class), image-space lane curves, metric lane estimates where calibrated labels exist, and the drivable
+area. The smoke preset uses local storage and no Drive mount. Set PRETRAINED to False for an offline model test. Real training writes checkpoints to Google Drive for resume.
 
 **Before you start**
 1. *Runtime -> Change runtime type -> A100 GPU* (Colab Pro / Pro+). High-RAM is on by default for A100.
 2. Datasets. The notebook **downloads the public ones itself** (`DOWNLOAD`, default `bdd100k,culane,tt100k`) into
    `DATASETS_DIR` on Google Drive (default `MyDrive/datasets`, one folder per source), once: later sessions find them
-   complete and skip the download. That set alone trains every stage A output:
+   complete and skip the download. This selection lacks calibrated 3D and identity labels.
 
 | source | downloaded from | size | trains |
 |---|---|---|---|
@@ -64,11 +85,11 @@ with a message when they would not fit). Converted samples are cached on Drive, 
 
 | preset | data | training samples | use |
 |---|---|---|---|
-| `smoke` | synthetic scenes, no downloads | 4 x 4 000 | about 15 min: proves the whole GPU path before you spend hours |
+| `smoke` | synthetic scenes, no dataset download | 2 × 128 | check all stages, including the last checkpoint and ONNX |
 | `quick` | up to 20 000 frames per source | 16 x 30 000 | first real numbers, catches conversion problems |
 | `full` | every frame | 50 x 100 000 | the stage A run; spans several sessions, resumed automatically |
 
-The throughput check (section 4) measures images / s on your data and prints the expected training time before the
+Choose a fresh RUN_NAME for a new experiment. The real presets require BDD100K and CULane training and validation splits. The throughput check (section 4) measures images / s on your data and prints the expected training time before the
 long run starts. Batch size (48 on an 80 GB A100, 32 on 40 GB) and learning rate are set from the GPU; if the batch
 does not fit, the check halves it.
 """)
@@ -84,8 +105,10 @@ SOURCES = "auto"                                   # @param {type:"string"}
 DRIVE_DIR = "/content/drive/MyDrive/sparc"         # @param {type:"string"}
 RUN_NAME = ""                                      # @param {type:"string"}
 RESUME = True                                      # @param {type:"boolean"}
-BACKBONE = "vit_t16_dinov3"                        # @param ["vit_t16_dinov3", "vit_s16_dinov3", "convnext_t_dinov3", "yolo26s"]
-DISTILL = True                                     # @param {type:"boolean"}
+LANE_FAN = False                                   # @param {type:"boolean"}
+CHEAP_FUSION = False                               # @param {type:"boolean"}
+BACKBONE = "yolo26s"                        # @param ["vit_t16_dinov3", "vit_s16_dinov3", "convnext_t_dinov3", "yolo26s"]
+DISTILL = False                                     # @param {type:"boolean"}
 TEACHER = "dinov3_b"                               # @param ["dinov3_b", "dinov3_l", "dinov3_s"]
 EPOCHS = 0                                         # @param {type:"integer"}
 EPOCH_SIZE = 0                                     # @param {type:"integer"}
@@ -96,7 +119,7 @@ VAL_FRAMES_PER_SOURCE = 0                          # @param {type:"integer"}
 FULL_VALIDATION = True                             # @param {type:"boolean"}
 CACHE_CONVERTED = True                             # @param {type:"boolean"}
 REPO_URL = "https://github.com/pirazor/YoloMulti.git"  # @param {type:"string"}
-REPO_REF = "multitask"                             # @param {type:"string"}
+REPO_REF = "main"                             # @param {type:"string"}
 
 # advanced (testing / other machines)
 WORK_DIR = "/content"        # local SSD: code, unpacked datasets, converted samples
@@ -105,7 +128,7 @@ SKIP_INSTALL = False
 ALLOW_CPU = False            # run without a GPU (tests only)
 IMGSZ = [384, 640]
 PRETRAINED = True
-SMOKE_FRAMES = 1200          # synthetic training frames of the smoke preset
+SMOKE_FRAMES = 128          # synthetic training frames of the smoke preset
 SKIP_BENCH = False
 LOG_EVERY = 100
 DISK_MARGIN_GB = 20          # local disk kept free while unpacking (a source that does not fit is skipped)
@@ -115,7 +138,7 @@ code('''
 # preset defaults (a non-zero setting above wins)
 PRESETS = {
     #           epochs  epoch_size  train frames/source  val frames/source  val_every
-    "smoke": dict(epochs=4, epoch_size=4000, train_limit=None, val_limit=200, val_every=2),
+    "smoke": dict(epochs=2, epoch_size=128, train_limit=None, val_limit=16, val_every=1),
     "quick": dict(epochs=16, epoch_size=30000, train_limit=20000, val_limit=800, val_every=2),
     "full": dict(epochs=50, epoch_size=100000, train_limit=None, val_limit=2000, val_every=2),
 }
@@ -125,7 +148,7 @@ EPOCH_SIZE = EPOCH_SIZE or P["epoch_size"]
 TRAIN_LIMIT = TRAIN_FRAMES_PER_SOURCE or P["train_limit"]
 VAL_LIMIT = VAL_FRAMES_PER_SOURCE or P["val_limit"]
 VAL_EVERY = P["val_every"]
-RUN_NAME = RUN_NAME or f"stage_a_{PRESET}"
+RUN_NAME = RUN_NAME or f"stage_a_detail_{PRESET}"
 print(f"preset {PRESET}: {EPOCHS} epochs x {EPOCH_SIZE} samples, train frames/source {TRAIN_LIMIT or 'all'}, "
       f"val frames/source {VAL_LIMIT}, validate every {VAL_EVERY} epochs, run '{RUN_NAME}'")
 ''')
@@ -168,33 +191,57 @@ def secret(name):
 
 WORK = Path(WORK_DIR)
 WORK.mkdir(parents=True, exist_ok=True)
-if IN_COLAB and any(str(p).startswith("/content/drive") for p in (DATASETS_DIR, DRIVE_DIR)):
+if PRESET == "smoke" and DRIVE_DIR == "/content/drive/MyDrive/sparc":
+    DRIVE_DIR = str(WORK / "smoke_results")
+if IN_COLAB and (DRIVE_DIR.startswith("/content/drive") or
+                 (PRESET != "smoke" and DATASETS_DIR.startswith("/content/drive"))):
     from google.colab import drive
     drive.mount("/content/drive")
 
 if REPO_DIR:
     REPO = Path(REPO_DIR).resolve()
+elif globals().get("SOURCE_ZIP"):
+    import base64, hashlib, io, tempfile, zipfile
+    payload = base64.b64decode(SOURCE_ZIP)
+    if hashlib.sha256(payload).hexdigest() != SOURCE_HASH:
+        raise ValueError("Notebook source checksum mismatch")
+    REPO = Path(tempfile.mkdtemp(prefix="sparc-", dir=WORK))
+    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+        archive.extractall(REPO)
+    print("Bundled source SHA256", SOURCE_HASH)
+elif Path("sparc/cfg/stage_a_detail.yaml").is_file():
+    REPO = Path.cwd()
 else:
-    REPO = WORK / "YoloMulti"
-    url, token = REPO_URL, secret("GITHUB_TOKEN")
-    if token and url.startswith("https://github.com/"):
-        url = url.replace("https://", f"https://x-access-token:{token}@")
-    if (REPO / ".git").exists():
-        sh(f"git -C {q(str(REPO))} fetch -q --depth 1 {q(url)} {q(REPO_REF)} && git -C {q(str(REPO))} checkout -q FETCH_HEAD")
-    else:
-        sh(f"git clone -q --depth 1 --branch {q(REPO_REF)} {q(url)} {q(str(REPO))}")
-NEEDS = ["sparc/engine/trainer.py", "sparc/tools/prepare.py", "sparc/tools/viz.py", "sparc/data/converters/bdd100k.py"]
+    import tempfile
+    from urllib.parse import urlsplit
+    origin = urlsplit(REPO_URL)
+    if origin.scheme != "https" or origin.username or origin.password or origin.query or origin.fragment:
+        raise ValueError("Use a public HTTPS clone URL without credentials, or set REPO_DIR")
+    REPO = Path(tempfile.mkdtemp(prefix="sparc-", dir=WORK))
+    subprocess.run(["git", "init", "-q", str(REPO)], check=True)
+    subprocess.run(["git", "-C", str(REPO), "fetch", "-q", "--depth", "1", "--", REPO_URL, REPO_REF], check=True)
+    subprocess.run(["git", "-C", str(REPO), "checkout", "-q", "--detach", "FETCH_HEAD"], check=True)
+NEEDS = ["sparc/cfg/stage_a_detail.yaml", "sparc/nn/detail.py", "sparc/nn/detail_losses.py"]
 missing = [f for f in NEEDS if not (REPO / f).exists()]
 if missing:
-    raise SystemExit(f"the code at REPO_REF={REPO_REF!r} is older than this notebook (missing {missing}); "
-                     "set REPO_REF to the branch this notebook came from ('multitask'), restart and Run all")
+    raise SystemExit(f"Missing {missing}. Use the portable notebook, a matching REPO_REF, or set REPO_DIR.")
 sys.path.insert(0, str(REPO))
 os.environ["PYTHONPATH"] = str(REPO) + os.pathsep + os.environ.get("PYTHONPATH", "")
 os.chdir(REPO)
 if not SKIP_INSTALL:
     sh(f'{q(sys.executable)} -m pip install -q "ultralytics==8.4.171" "timm>=1.0.20" scipy onnx onnxruntime onnxslim gdown')
-os.environ.setdefault("YOLO_OFFLINE", "1")  # no Ultralytics telemetry / update checks
-hf = secret("HF_TOKEN")
+if PRETRAINED and BACKBONE == "yolo26s" and not (REPO / "yolo26s.pt").exists():
+    # Resolve the public checkpoint before offline mode. Fail instead of silently using a random trunk.
+    cached_weights = WORK.resolve() / "yolo26s.pt"
+    if cached_weights.is_file():
+        shutil.copy2(cached_weights, REPO / "yolo26s.pt")
+    else:
+        from ultralytics.utils.downloads import attempt_download_asset
+        weights = Path(attempt_download_asset("yolo26s.pt"))
+        if not weights.is_file():
+            raise FileNotFoundError("Download yolo26s.pt or explicitly disable PRETRAINED")
+os.environ.setdefault("YOLO_OFFLINE", "1")
+hf = secret("HF_TOKEN") if DISTILL or BACKBONE != "yolo26s" else None
 if hf:
     os.environ["HF_TOKEN"] = hf
 print("code", REPO, "commit", subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
@@ -252,7 +299,7 @@ RUN_DIR.mkdir(parents=True, exist_ok=True)
 if PRESET == "smoke":
     from sparc.data.synthetic import make_dataset
 
-    syn = DATA / "converted" / "synthetic"
+    syn = DATA / "converted" / f"synthetic_{SMOKE_FRAMES}"
     if not (syn / "manifest.json").exists():
         make_dataset(syn, n_train=SMOKE_FRAMES, n_val=max(16, SMOKE_FRAMES // 10), seed=0, overwrite=True)
     m = {"train": [{"root": str(syn), "weight": 1.0}], "val": [{"root": str(syn), "limit": VAL_LIMIT}]}
@@ -282,8 +329,16 @@ else:
     t0 = time.time()
     PREPARED = prepare(DATASETS_DIR, DATA, DRIVE / "cache" if CACHE_CONVERTED else None, SOURCES,
                        jobs=min(4, max(1, WORKERS // 3)), margin_gb=DISK_MARGIN_GB)
-    if not PREPARED:
-        raise SystemExit("no source could be prepared (see the log above)")
+    required = {"bdd100k", "culane"} | {v.strip() for v in DOWNLOAD.split(",") if v.strip()}
+    missing = required - set(PREPARED)
+    if missing:
+        raise SystemExit(f"Required sources missing {sorted(missing)}. Check disk and conversion logs.")
+    for source in required:
+        if not PREPARED[source].frames.get("train"):
+            raise ValueError(f"Empty training split for {source}")
+    for source in ("bdd100k", "culane"):
+        if not PREPARED[source].frames.get("val"):
+            raise ValueError(f"Empty validation split for {source}")
     TRAIN_MANIFEST, VAL_FULL_MANIFEST = write_manifests(PREPARED, DATA, TRAIN_LIMIT, VAL_LIMIT)
     print(f"\\nprepared in {(time.time() - t0) / 60:.0f} min")
     for s, r in PREPARED.items():
@@ -313,7 +368,7 @@ from sparc.tools.viz import draw_item
 
 data_cfg = DataCfg.load(TRAIN_MANIFEST)
 CAMERA = VirtualCamera(tuple(IMGSZ), 60.0)
-VOCAB = SignVocab.from_manifests([s.root for s in data_cfg.train] + [s.root for s in data_cfg.val])
+VOCAB = SignVocab.from_manifests([s.root for s in data_cfg.train])
 print(f"{len(VOCAB)} fine sign classes")
 rows = []
 torch.manual_seed(0)
@@ -336,7 +391,7 @@ plt.show()
 # ======================================================================================================== weights / config
 md("""
 ## 4 · Pretrained weights and configuration
-The default backbone is the DINOv3-distilled ViT-Tiny and the distillation teacher DINOv3 ViT-B. Their Hugging Face
+The default is YOLO26s with the teacher disabled. For optional DINOv3 backbones and teachers, the Hugging Face
 repositories are under the DINOv3 licence: if the download is refused, the notebook stops (it never trains with
 substitute weights). Accept the licence on the model page (link printed below), add a Colab secret `HF_TOKEN` with a
 read token, and re-run. On a resumed run the saved configuration is reused.
@@ -374,7 +429,7 @@ def timm_name(key):
     return spec["timm"] + "." + spec["tag"] if spec["kind"] != "yolo" else None
 
 
-BASE = TrainCfg.load(REPO / "sparc" / "cfg" / "stage_a.yaml")  # reference recipe: lr at its batch, warm-up
+BASE = TrainCfg.load(REPO / "sparc" / "cfg" / "stage_a_detail.yaml")  # reference recipe: lr at its batch, warm-up
 
 
 def configure_batch(cfg, batch):
@@ -394,11 +449,7 @@ if RESUMING:
         print(f"extending the run from {cfg.epochs} to {EPOCHS} epochs")
         cfg.epochs = EPOCHS
     if BATCH_USER and BATCH_USER != cfg.batch:
-        print(f"batch {cfg.batch} -> {BATCH_USER} (set in the settings); the learning rate of the run is kept")
-        cfg.batch = BATCH_USER
-    elif cfg.batch > BATCH_AUTO:
-        print(f"note: this run uses batch {cfg.batch}, more than this GPU would get ({BATCH_AUTO}); if training stops "
-              f"with 'CUDA out of memory', set BATCH = {BATCH_AUTO} and re-run")
+        raise ValueError("Resume requires the original batch and sufficient memory. Use a new run to change batch.")
     print(f"resuming {RUN_DIR} with its saved configuration (backbone {cfg.model.backbone})")
 else:
     backbone, teacher = BACKBONE, TEACHER
@@ -412,9 +463,19 @@ else:
     overrides = {"epochs": EPOCHS, "epoch_size": EPOCH_SIZE, "workers": WORKERS, "amp": AMP, "val_every": VAL_EVERY,
                  "log_every": LOG_EVERY, "model.backbone": backbone, "model.pretrained": PRETRAINED,
                  "model.imgsz": list(IMGSZ), "distill.enabled": distill, "distill.teacher": teacher}
-    cfg = TrainCfg.load(REPO / "sparc" / "cfg" / "stage_a.yaml", overrides)
+    cfg = TrainCfg.load(REPO / "sparc" / "cfg" / "stage_a_detail.yaml", overrides)
+    cfg.model.cheap_fusion = CHEAP_FUSION
+    cfg.model.lane_fan = LANE_FAN
+    if cfg.epoch_size < BATCH:
+        raise ValueError("EPOCH_SIZE must cover at least one batch")
+    if PRESET == "smoke":
+        cfg.fitness = {"synthetic/agents_mAP50-95": 0.35, "synthetic/elements_mAP50-95": 0.25,
+                       "synthetic/da_mIoU": 0.20, "synthetic/lane_F1": 0.20}
     configure_batch(cfg, BATCH)
-CFG_FILE.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
+if not RESUMING and (LAST.exists() or (RUN_DIR / "weights" / "best.pt").exists()):
+    raise FileExistsError("Choose a fresh RUN_NAME or resume the existing checkpoint.")
+if not RESUMING:
+    CFG_FILE.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
 print(yaml.safe_dump({k: cfg.to_dict()[k] for k in ("model", "distill", "epochs", "epoch_size", "batch", "lr",
                                                    "warmup_iters", "amp", "val_every")}, sort_keys=False))
 ''')
@@ -463,14 +524,15 @@ def last_row(results_csv):
 
 THROUGHPUT = None
 if not SKIP_BENCH and not RESUMING:
-    bench = WORK / "bench"
+    import tempfile
     bm = yaml.safe_load(TRAIN_MANIFEST.read_text())
     bm["val"] = [dict(v, limit=8) for v in bm["val"]][:1]
     (WORK / "bench_data.yaml").write_text(yaml.safe_dump(bm, sort_keys=False))
     while True:
-        shutil.rmtree(bench, ignore_errors=True)
+        bench = Path(tempfile.mkdtemp(prefix="bench-", dir=WORK))
         bcfg = TrainCfg.from_dict(cfg.to_dict())
-        bcfg.epochs, bcfg.epoch_size, bcfg.log_every, bcfg.val_every = 1, cfg.batch * (40 if DEVICE != "cpu" else 3), 10, 0
+        bcfg.train_only = True
+        bcfg.epochs, bcfg.epoch_size, bcfg.log_every, bcfg.val_every = 1, cfg.batch * (3 if PRESET == "smoke" or DEVICE == "cpu" else 40), 10, 0
         (WORK / "bench_cfg.yaml").write_text(yaml.safe_dump(bcfg.to_dict(), sort_keys=False))
         rc = run([sys.executable, "-m", "sparc", "train", "--cfg", WORK / "bench_cfg.yaml", "--data",
                   WORK / "bench_data.yaml", "--out", bench, "--device", DEVICE])
@@ -503,7 +565,21 @@ cmd = [sys.executable, "-m", "sparc", "train", "--cfg", CFG_FILE, "--data", TRAI
 if RESUMING:
     cmd += ["--resume", LAST, "--signs", RUN_DIR / "signs.json"]
 t0 = time.time()
-rc = run(cmd, log=RUN_DIR / "train.log")
+if RESUMING:
+    completed = torch.load(LAST, map_location="cpu", weights_only=True)["epoch"]
+    if completed < cfg.epochs:
+        cfg_file = RUN_DIR / "resume_cfg.yaml"
+        cfg_file.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
+        cmd[cmd.index("--cfg") + 1] = cfg_file
+else:
+    completed = 0
+if completed > cfg.epochs:
+    raise ValueError("Checkpoint has more epochs than requested")
+rc = run(cmd, log=RUN_DIR / "train.log") if completed < cfg.epochs else 0
+if rc:
+    raise RuntimeError(f"Training failed with exit code {rc}. Evaluation and export stopped.")
+if RESUMING and completed < cfg.epochs:
+    CFG_FILE.write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False))
 print(f"\\ntraining {'finished' if rc == 0 else 'stopped'} after {(time.time() - t0) / 3600:.2f} h (exit code {rc})")
 ''')
 
@@ -584,7 +660,7 @@ from sparc.tools.viz import draw_prediction
 
 BEST = RUN_DIR / "weights" / "best.pt"
 if not BEST.exists():
-    BEST = LAST
+    raise FileNotFoundError("Missing best checkpoint. Verify validation and positive labels.")
 model, vocab, mcfg = load_for_eval(BEST, DEVICE)
 val_cfg = DataCfg.load(TRAIN_MANIFEST)
 panels = []
@@ -619,17 +695,28 @@ code('''
 if FULL_VALIDATION:
     rc = run([sys.executable, "-m", "sparc", "val", "--weights", BEST, "--data", VAL_FULL_MANIFEST, "--out",
               RUN_DIR / "val_full", "--device", DEVICE, "--workers", WORKERS])
-    full = json.loads((RUN_DIR / "val_full" / "val.json").read_text()) if rc == 0 else {}
+    if rc:
+        raise RuntimeError(f"Validation failed with exit code {rc}")
+    full = json.loads((RUN_DIR / "val_full" / "val.json").read_text())
+    missing = (set(cfg.fitness) | {"fitness"}) - set(full)
+    if missing:
+        raise RuntimeError(f"Missing required full-validation metrics {sorted(missing)}")
     checks = [("bdd100k/bdd10_mAP50-95", "BDD100K 10-class mAP50-95", None),
               ("bdd100k/agents_mAP50-95", "BDD100K road users mAP50-95", None),
-              ("bdd100k/da_IoU_fg", "BDD100K drivable IoU (all drivable pixels)", 0.92),
-              ("bdd100k/da_mIoU", "BDD100K drivable mIoU (direct, alternative)", None),
+              ("bdd100k/da_IoU_fg", "BDD100K drivable IoU (all drivable pixels)", None),
+              ("bdd100k/da_mIoU", "BDD100K drivable mIoU (direct, alternative)", 0.92),
               ("culane/lane_F1", "CULane F1", 0.79), ("mtsd/sign_top1", "MTSD sign top-1 (matched boxes)", None),
               ("lisa_tl/light_color_acc", "LISA light colour accuracy", None),
               ("openlane/lane_F1", "OpenLane lane F1 (image)", None), ("openlane/lane_order_acc", "OpenLane ego-order accuracy", None)]
+    if PRESET == "smoke":
+        checks = [(key, key, None) for key in cfg.fitness]
+    if PRESET != "smoke" and any(k not in full for k, _, target in checks if target is not None):
+        raise RuntimeError("Missing Stage A acceptance metrics")
     table = [(name, full[k], ("pass" if full[k] >= t else "below") if t is not None else "compare with baseline")
              for k, name, t in checks if k in full]
     display(pd.DataFrame(table, columns=["metric", "value", "target"]).round(4))
+    below = [k for k, _, target in checks if target is not None and full[k] < target]
+    print("Development targets below threshold", below, "Official evaluation and hardware timing remain separate.")
     print(f"all metrics: {RUN_DIR / 'val_full' / 'val.json'}")
 ''')
 
@@ -642,6 +729,8 @@ cmd = [sys.executable, "-m", "sparc", "export", "--weights", BEST, "--out", EXPO
 if probe is not None:
     cmd += ["--image", probe]
 rc = run(cmd)
+if rc:
+    raise RuntimeError(f"Export failed with exit code {rc}")
 print("\\nnext: copy sparc_stage_a.onnx to the Jetson and build the engine with trtexec --fp16 (docs/sparc/phase0.md)")
 ''')
 
@@ -656,6 +745,12 @@ for p in sorted(RUN_DIR.rglob("*")):
 nb = {"nbformat": 4, "nbformat_minor": 5, "metadata": {
     "accelerator": "GPU", "colab": {"provenance": [], "gpuType": "A100", "machine_shape": "hm", "toc_visible": True},
     "kernelspec": {"display_name": "Python 3", "name": "python3"}, "language_info": {"name": "python"}}, "cells": []}
+if embedded:
+    # Keep the payload separate from the settings cell and out of version control.
+    payload = base64.b64encode(embedded).decode("ascii")
+    index = next(i for i, c in enumerate(cells) if c[1].startswith("import json, os, shlex"))
+    cells.insert(index, ("code", "#@title Embedded source (run once)\nSOURCE_HASH = " +
+                         repr(hashlib.sha256(embedded).hexdigest()) + "\nSOURCE_ZIP = " + repr(payload), None))
 for i, c in enumerate(cells):
     if c[0] == "code":
         ast.parse(c[1], filename=f"cell {i}")  # escaping mistakes in the templates above fail here, not in Colab

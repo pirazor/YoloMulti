@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Sequence
 import cv2
 import numpy as np
 import torch
+from scipy.optimize import linear_sum_assignment
 
 from adas_mt.engine.metrics import SegConfusion
 from sparc.data.dataset import class_to_order
@@ -93,10 +94,25 @@ class ElementEvaluator:
         self.light = [0, 0]
         self.sign = [0, 0]
         self.recall = [0, 0]
+        self.sign_total = self.light_total = 0
+        self.proposal_gt = 0
+        self.proposal_hits = {30: 0, 50: 0}
+
+    def proposals(self, boxes, gt):
+        """Class-agnostic top-k recall with one-to-one matching at fixed thresholds."""
+        self.proposal_gt += len(gt)
+        if len(boxes) and len(gt):
+            overlap = _iou(boxes, gt)
+            for threshold in self.proposal_hits:
+                good = overlap >= threshold / 100
+                i, j = linear_sum_assignment(~good)
+                self.proposal_hits[threshold] += int(good[i, j].sum())
 
     def update(self, pred_boxes, pred_scores, pred_cls, pred_attr, pred_sign, gt_boxes, gt_cls, gt_attr, gt_sign) -> None:
         gt_boxes = np.asarray(gt_boxes).reshape(-1, 4)
         self.recall[1] += len(gt_boxes)
+        self.sign_total += int(((np.asarray(gt_cls) == EL_SIGN) & (np.asarray(gt_sign) >= 0)).sum())
+        self.light_total += int(((np.asarray(gt_cls) == EL_LIGHT) & (np.asarray(gt_attr) >= 0)).sum())
         if len(gt_boxes) == 0 or len(pred_boxes) == 0:
             return
         order = np.argsort(-np.asarray(pred_scores))
@@ -119,6 +135,17 @@ class ElementEvaluator:
 
     def results(self, prefix: str) -> Dict[str, float]:
         out = {f"{prefix}el_recall50": self.recall[0] / max(self.recall[1], 1)}
+        if self.proposal_gt:
+            for threshold, hits in self.proposal_hits.items():
+                out[f"{prefix}el_proposal_recall{threshold}"] = hits / self.proposal_gt
+        if self.sign_total:
+            out[f"{prefix}n_sign_known"] = self.sign_total
+            out[f"{prefix}n_sign_matched"] = self.sign[1]
+            out[f"{prefix}sign_end_to_end"] = self.sign[0] / self.sign_total
+        if self.light_total:
+            out[f"{prefix}n_light_labeled"] = self.light_total
+            out[f"{prefix}n_light_matched"] = self.light[1]
+            out[f"{prefix}light_end_to_end"] = self.light[0] / self.light_total
         if self.light[1]:
             out[f"{prefix}light_color_acc"] = self.light[0] / self.light[1]
         if self.sign[1]:
@@ -153,7 +180,8 @@ class LaneEvaluator:
 
     def __init__(self, iou_thr: float = 0.5, width_at_1640: float = 30.0):
         self.iou_thr, self.w1640 = iou_thr, width_at_1640
-        self.tp = self.fp = self.fn = 0
+        self.tp = self.fp = self.fn = self.tp75 = 0
+        self.best_overlap = 0.0
         self.order = [0, 0]
         self.direction = [0, 0]
 
@@ -161,16 +189,19 @@ class LaneEvaluator:
         hw = gt.hw
         w = max(1, int(round(self.w1640 * hw[1] / 1640)))
         gm = render_lanes([l.points for l in gt.lanes], hw, w)
-        pm = render_lanes([p["points"] for p in pred], hw, w)
+        pm = [np.maximum.reduce(render_lanes(p.get("segments", [p["points"]]), hw, w)) for p in pred]
         if not gm or not pm:
             self.fp += len(pm)
             self.fn += len(gm)
             return
         iou = np.zeros((len(pm), len(gm)))
+        gt_area = [cv2.countNonZero(m) for m in gm]
         for i, a in enumerate(pm):
+            area = cv2.countNonZero(a)
             for j, b in enumerate(gm):
-                inter = np.logical_and(a, b).sum()
-                iou[i, j] = inter / max(np.logical_or(a, b).sum(), 1)
+                inter = cv2.countNonZero(cv2.bitwise_and(a, b))
+                iou[i, j] = inter / max(area + gt_area[j] - inter, 1)
+        self.best_overlap += float(iou.max(axis=0).sum())
         used_p, used_g = set(), set()
         for i, j in sorted(((i, j) for i in range(len(pm)) for j in range(len(gm))), key=lambda ij: -iou[ij]):
             if iou[i, j] < self.iou_thr:
@@ -180,6 +211,7 @@ class LaneEvaluator:
             used_p.add(i)
             used_g.add(j)
             self.tp += 1
+            self.tp75 += int(iou[i, j] >= 0.75)
             lane = gt.lanes[j]
             if lane.order != LANE_ORDER_UNLABELLED and not lane.weak:
                 self.order[1] += 1
@@ -194,6 +226,10 @@ class LaneEvaluator:
         p = self.tp / max(self.tp + self.fp, 1)
         r = self.tp / max(self.tp + self.fn, 1)
         out = {f"{prefix}lane_F1": 2 * p * r / max(p + r, 1e-9), f"{prefix}lane_P": p, f"{prefix}lane_R": r}
+        out[f"{prefix}lane_F1_75"] = 2 * self.tp75 / max(2 * self.tp + self.fp + self.fn, 1)
+        out[f"{prefix}n_lane_predictions"] = self.tp + self.fp
+        # Shape diagnostic only. The same predicted line may be closest to several labels.
+        out[f"{prefix}lane_mean_best_iou"] = self.best_overlap / max(self.tp + self.fn, 1)
         if self.order[1]:
             out[f"{prefix}lane_order_acc"] = self.order[0] / self.order[1]
         if self.direction[1]:
@@ -228,9 +264,12 @@ class SourceEvaluator:
                 vocab = np.isin(e["cls"], list(lm.el_vocab))
                 self.elements.update(e["boxes"][vocab], e["scores"][vocab], e["cls"][vocab], s.el_boxes, s.el_cls)
                 gt_sign = np.array([batch["vocab"].id(n) for n in s.el_sign.tolist()]) if "vocab" in batch else np.full(len(s.el_cls), -1)
+                if "proposals" in e:
+                    self.attrs.proposals(e["proposals"], s.el_boxes)
                 self.attrs.update(e["boxes"][vocab], e["scores"][vocab], e["cls"][vocab], e["attr"][vocab], e["sign"][vocab],
                                   s.el_boxes, s.el_cls, s.el_attr, gt_sign)
-            if lm.agents and lm.elements:
+            if (lm.agents and lm.elements and set(lm.cls_vocab) == set(range(len(AGENT_CLASSES)))
+                    and set(lm.el_vocab) == set(range(len(ELEMENT_CLASSES)))):
                 va = np.isin(a["cls"], list(lm.cls_vocab))
                 ve = np.isin(e["cls"], list(lm.el_vocab))
                 boxes = np.concatenate([a["boxes"][va], e["boxes"][ve]])
@@ -253,7 +292,7 @@ class SourceEvaluator:
         if self.flags["elements"]:
             out.update(self.elements.results(pre + "elements_"))
             out.update(self.attrs.results(pre))
-        if self.flags["agents"] and self.flags["elements"]:
+        if self.bdd.tcls and self.source in ("bdd100k", "synthetic"):
             out.update({k: v for k, v in self.bdd.results(pre + "bdd10_").items() if "AP50_" not in k})
         if self.flags["da"]:
             out.update(self.seg.results(pre))

@@ -39,8 +39,9 @@ def cmd_train(a: argparse.Namespace) -> int:
     from sparc.engine.config import DataCfg, TrainCfg
     from sparc.engine.trainer import Trainer
 
-    overrides = {"epochs": a.epochs, "batch": a.batch, "workers": a.workers, "lr": a.lr, "epoch_size": a.epoch_size,
-                 "amp": a.amp, "model.backbone": a.backbone, "model.pretrained": a.pretrained, "distill.enabled": a.distill}
+    overrides = {"train_only": a.train_only, "epochs": a.epochs, "batch": a.batch, "workers": a.workers, "lr": a.lr, "epoch_size": a.epoch_size,
+                 "amp": a.amp, "model.backbone": a.backbone, "model.pretrained": a.pretrained, "distill.enabled": a.distill,
+                 "model.cheap_fusion": a.cheap_fusion}
     cfg = TrainCfg.load(a.cfg, overrides)
     data = DataCfg.load(a.data)
     if a.signs:
@@ -54,16 +55,19 @@ def cmd_train(a: argparse.Namespace) -> int:
 
 def cmd_val(a: argparse.Namespace) -> int:
     from sparc.engine.config import DataCfg
-    from sparc.engine.trainer import Trainer, load_for_eval
+    from sparc.engine.trainer import load_for_eval, validate_model
+    from sparc.data.vocab import SignVocab
 
     model, vocab, cfg = load_for_eval(a.weights, a.device or ("cuda:0" if __import__("torch").cuda.is_available() else "cpu"))
     data = DataCfg.load(a.data)
-    data.signs = a.signs or str(Path(a.weights).resolve().parent.parent / "signs.json")
-    if not Path(data.signs).exists():
-        data.signs = None
-    cfg.workers = a.workers if a.workers is not None else cfg.workers
-    tr = Trainer(cfg, DataCfg(train=data.val, val=data.val, signs=data.signs), a.out, device=a.device)
-    res = tr.validate(model)
+    if a.signs:
+        supplied = SignVocab.load(a.signs)
+        if supplied.names != vocab.names or supplied.aliases != vocab.aliases:
+            raise ValueError("--signs disagrees with the checkpoint vocabulary or aliases")
+    if a.workers is not None:
+        cfg.workers = a.workers
+    res = validate_model(model, vocab, cfg, data, device=a.device)
+    Path(a.out).mkdir(exist_ok=True, parents=True)
     print(json.dumps(res, indent=1))
     (Path(a.out) / "val.json").write_text(json.dumps(res, indent=1))
     return 0
@@ -96,7 +100,7 @@ def cmd_export(a: argparse.Namespace) -> int:
         inputs["image"] = torch.from_numpy(warped).permute(2, 0, 1)[None].float() / 255.0
     out = Path(a.out or Path(a.weights).with_suffix(".onnx"))
     info = export_graph(dep, inputs, out, dep.output_names(), opset=a.opset, check=True)
-    meta = {"format": "sparc", "version": 1, "weights": str(a.weights), "inputs": info.inputs, "outputs": info.outputs,
+    meta = {"format": "sparc", "version": 2, "weights": str(a.weights), "inputs": info.inputs, "outputs": info.outputs,
             "virtual_camera": {"hw": list(cam.hw), "hfov_deg": cam.hfov_deg, "K": cam.K.tolist()},
             "agent_classes": list(AGENT_CLASSES), "element_classes": list(ELEMENT_CLASSES),
             "element_attrs": list(ELEMENT_ATTRS), "signs": vocab.names, "da_classes": list(DA_CLASSES),
@@ -105,6 +109,24 @@ def cmd_export(a: argparse.Namespace) -> int:
             "columns": {"agents": list(AGENT_COLUMNS), "elements": list(ELEMENT_COLUMNS), "lane_meta": list(LANE_META_COLUMNS)},
             "preprocess": "undistort + rectify to a pinhole, warp into the virtual camera (K_v K_rig^-1), RGB / 255",
             "audit": info.audit, "ort_parity": info.parity}
+    meta["model"] = cfg.to_dict()["model"]
+    meta["sign_aliases"] = vocab.aliases
+    meta["unknown_element_attribute"] = {"id": -1, "probability": 0.0}
+    # Frame exposure is a prerequisite for a usable head, never evidence of held-out performance.
+    exposure = getattr(model, "supervision_counts", None)
+    meta["supervision_counts"] = exposure
+    meta["unverified_fields"] = ["agent_emb"]
+    for name, task in (("agents", "agents"), ("elements", "elements"), ("da", "da"), ("lane_meta.exist", "lane_geom"),
+                       ("agents[:, :, 6:]", "box3d"), ("elements.attr", "el_attr"),
+                       ("elements.sign", "el_sign"), ("lane_pts.metric", "lane_3d"),
+                       ("lane_meta.direction", "lane_dir"), ("lane_meta.order", "lane_order"),
+                       ("lane_meta.continuity", "lane_cont"), ("lane_meta.type", "lane_type")):
+        if not exposure or not exposure.get(task):
+            meta["unverified_fields"].append(name)
+    if cfg.model.image_lanes:
+        if not exposure or not exposure.get("image_lanes"):
+            meta["unverified_fields"].append("image_lanes")
+        meta["columns"]["image_lanes"] = ["x_over_width", "y_over_height", "visibility"]
     embed_meta(out, meta)
     out.with_suffix(".json").write_text(json.dumps(meta, indent=1))
     print(json.dumps({"onnx": str(out), "mbytes": round(info.mbytes, 1), "audit": info.audit,
@@ -187,6 +209,9 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--backbone", default=None)
     t.add_argument("--pretrained", default=None, type=lambda v: v.lower() in ("1", "true", "yes"))
     t.add_argument("--distill", default=None, type=lambda v: v.lower() in ("1", "true", "yes"))
+    t.add_argument("--train-only", action="store_true", default=None, help="skip validation and best checkpoint selection")
+    t.add_argument("--cheap-fusion", action=argparse.BooleanOptionalAction, default=None,
+                   help="use the depthwise road fusion variant")
     t.set_defaults(fn=cmd_train)
 
     v = sub.add_parser("val", help="evaluate a checkpoint on the manifest's validation sources")

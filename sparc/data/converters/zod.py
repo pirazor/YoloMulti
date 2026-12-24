@@ -57,7 +57,7 @@ Mapping:
 
 Label mask per frame: ``agents`` + ``cls_vocab`` when object_detection exists, ``elements`` with ``el_vocab = (0, 1)``
 (object_detection) or ``(traffic_sign,)`` (traffic_signs only), ``el_sign`` when traffic_signs exists, ``da`` /
-``lane_mask`` when the respective file exists. Licence: CC BY-SA 4.0 (``bsd``).
+``lane_mask`` when the respective file exists. Licence: CC BY-SA 4.0.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ def add_args(p: argparse.ArgumentParser) -> None:
                    help="which trainval file to use (auto: full if present, else mini)")
     p.add_argument("--trainval", default=None, help="explicit trainval json (overrides --version)")
     p.add_argument("--anonymization", default="blur", choices=("blur", "dnat"), help="camera_front_<x> folder")
-    add_common_args(p, default_licence="bsd")
+    add_common_args(p, default_licence="CC-BY-SA-4.0")
     nominal_camera_args(p, hfov=110.0, height=1.6, horizon=0.5)
 
 

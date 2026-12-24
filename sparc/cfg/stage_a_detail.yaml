@@ -1,0 +1,55 @@
+# Stage A with local element proposals and image-space lanes. Keep the original fusion for the first run.
+model:
+  backbone: yolo26s
+  pretrained: true
+  imgsz: [384, 640]
+  hfov: 60.0
+  width: 192
+  decoder_layers: 3
+  n_agents: 120
+  n_elements: 40
+  n_lanes: 24
+  local_elements: 24
+  element_priors: true
+  image_lanes: true
+  lane_fan: false  # optional perspective priors for image knots
+  shared_values: true
+  merged_attention: true
+  fixed_lane_refs: true
+  cheap_fusion: false
+  lane_aux: true
+  norm_mode: auto
+aug:
+  scale: [0.8, 1.2]
+  translate: 0.06
+  hflip: 0.0  # enable only with a validated mirror mapping for the sign vocabulary
+  hsv_h: 0.01
+  hsv_s: 0.4
+  hsv_v: 0.35
+  height_jitter: 0.1
+gains:
+  center: 0.25
+  lane_span: 5.0
+  lane_row: 10.0
+  lane_row_vis: 1.0
+  nominal_metric: 0.1
+  global_sign: true
+  mal_detach: true
+distill:
+  enabled: false
+  teacher: dinov3_b
+  weight: 1.0
+  max_grad_ratio: 0.5
+epochs: 30
+batch: 16
+workers: 4
+lr: 0.0002
+backbone_lr_mult: 0.1
+weight_decay: 0.0001
+warmup_iters: 1000
+grad_clip: 0.1
+amp: bf16
+ema: 0.9998
+log_every: 25
+# These are required at every model selection step. For a subset, name the metrics it supports.
+fitness: {bdd100k/agents_mAP50-95: 0.35, bdd100k/elements_mAP50-95: 0.25, bdd100k/da_mIoU: 0.2, culane/lane_F1: 0.2}

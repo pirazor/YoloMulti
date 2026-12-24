@@ -2,6 +2,7 @@
 convention (and once under a plain OpenCV camera frame) so the convention detector is exercised."""
 
 import json
+from collections import Counter
 from pathlib import Path
 
 import cv2
@@ -9,7 +10,8 @@ import numpy as np
 import pytest
 
 from sparc.cli import main
-from sparc.data.converters.openlane import convention_errors, detect_convention
+from sparc.data.converters.base import ConvertStats
+from sparc.data.converters.openlane import _frame, convention_errors, detect_convention
 from sparc.data.geometry import project_ego
 from sparc.data.schema import LANE_CONTINUITY, LANE_ORDER_UNLABELLED, LANE_TYPES, Sample
 
@@ -46,7 +48,7 @@ def _lane_json(y, attr, cat, convention, vis=None, track=0):
 def _anno(convention, lanes=LANES, extra=()):
     lane_lines = [_lane_json(y, a, c, convention, track=i) for i, (y, a, c) in enumerate(lanes)] + list(extra)
     ext = np.eye(4)
-    ext[:3, 3] = (1.5, 0.0, 2.1)
+    ext[:3, 3] = (1.5, 0.0, CAM_H)
     return {"intrinsic": K.tolist(), "extrinsic": ext.tolist(), "lane_lines": lane_lines}
 
 
@@ -84,10 +86,11 @@ def test_convert(root, convention, tmp_path, capsys):
     text = capsys.readouterr().out
     assert "4 frames" in text and "image missing: 1" in text and "lane < 2 visible points: 1" in text
     assert "lane point not visible: 135" in text  # 10 far points x 10 lanes written + 35 of the one-visible lane
-    assert "lane category unknown: 1" in text and "height from extrinsic (frame without lanes): 1" in text
+    assert "lane category unknown: 1" in text
     m = json.loads((out / "manifest.json").read_text())
     assert m["splits"] == {"train": 3, "val": 1} and m["source"] == "openlane" and m["licence"] == "research"
     assert m["xyz_convention"] == {convention: 3}
+    assert m["camera_source"] == "openlane_extrinsic_v1"
 
     s = Sample.load(out / "train" / "samples" / f"{SEG}__150913082291421700.npz")
     assert s.hw == (H, W) and s.calib == "measured" and np.array_equal(s.K, K)
@@ -102,7 +105,7 @@ def test_convert(root, convention, tmp_path, capsys):
     assert [l.continuity for l in s.lanes] == [LANE_CONTINUITY.index("dashed"), LANE_CONTINUITY.index("solid"),
                                                LANE_CONTINUITY.index("solid"), LANE_CONTINUITY.index("solid"), -1, -1]
     assert not any(l.weak for l in s.lanes)
-    # camera height from the near ground points; ego origin on the ground below the camera
+    # camera height from calibration; ego origin on the ground below the camera
     assert s.cam2ego[2, 3] == pytest.approx(CAM_H)
     assert np.allclose(s.cam2ego[:3, :3], [[0, 0, 1], [-1, 0, 0], [0, -1, 0]])
     for l, (y, _, _) in zip(s.lanes, LANES):
@@ -120,7 +123,7 @@ def test_convert(root, convention, tmp_path, capsys):
     s = Sample.load(out / "train" / "samples" / f"{SEG}__150913082391421700.npz")
     assert len(s.lanes) == 2 and s.frame_idx == 1
     s = Sample.load(out / "train" / "samples" / f"{SEG}__150913082591421700.npz")
-    assert s.lanes == [] and s.cam2ego[2, 3] == 2.1 and s.label_mask.lane_3d  # height from the extrinsic
+    assert s.lanes == [] and s.cam2ego[2, 3] == CAM_H and s.label_mask.lane_3d  # height from the extrinsic
     assert cv2.imread(str(out / "train" / "samples" / s.lane_mask), cv2.IMREAD_UNCHANGED).max() == 0
     s = Sample.load(out / "val" / "samples" / f"{SEG}__150913090000000000.npz")
     assert [l.order for l in s.lanes] == [1, 2] and s.frame_idx == 0
@@ -165,3 +168,69 @@ def test_convention_failure_is_counted(tmp_path, capsys):
     assert main(["convert", "openlane", "--", "--root", str(root), "--dst", str(out), "--splits", "train"]) == 0
     text = capsys.readouterr().out
     assert "1 frames" in text and "convention undetermined: 1" in text
+
+
+def test_camera_invariant_to_labels_and_preserves_grade(convention):
+    # A fixed mount with nonzero roll, pitch, yaw and horizontal offsets. The annotations
+    # change from an empty scene to horizontal, uphill and downhill lanes.
+    rotation, _ = cv2.Rodrigues(np.array([0.013, 0.035, -0.047]))
+    ext = np.eye(4)
+    ext[:3, :3] = rotation
+    ext[:3, 3] = [1.5, -0.2, CAM_H]
+    anno = _anno(convention, lanes=[])
+    anno["extrinsic"] = ext.tolist()
+    stats = ConvertStats("openlane")
+    empty = _frame(anno, (H, W), 8., stats, Counter())
+    pose = empty["cam2ego"]
+    np.testing.assert_allclose(pose[:3, 3], [0., 0., CAM_H])
+    # OpenCV basis vectors in the calibrated vehicle axes.
+    np.testing.assert_allclose(pose[:3, 0], -rotation[:, 1])
+    np.testing.assert_allclose(pose[:3, 1], -rotation[:, 2])
+    np.testing.assert_allclose(pose[:3, 2], rotation[:, 0])
+
+    for grade in (0., 0.06, -0.04):
+        ego = np.stack([XS, np.full_like(XS, -1.75), grade * XS], 1)
+        pw = (ego - [0., 0., CAM_H]) @ rotation
+        uv = _project(pw)
+        xyz = pw if convention == "waymo" else np.stack([-pw[:, 1], -pw[:, 2], pw[:, 0]], 1)
+        anno["lane_lines"] = [{"xyz": xyz.T.tolist(), "uv": uv.T.tolist(), "category": 1}]
+        out = _frame(anno, (H, W), 8., stats, Counter())
+        np.testing.assert_array_equal(out["K"], empty["K"])
+        np.testing.assert_array_equal(out["cam2ego"], pose)
+        lane = out["lanes"][0]
+        np.testing.assert_allclose(lane.points3d, ego, atol=1e-6)
+        reproj, depth = project_ego(lane.points3d, out["K"], out["cam2ego"])
+        assert np.all(depth > 0)
+        np.testing.assert_allclose(reproj, uv, atol=1e-3)
+    assert not stats.skipped_frames
+
+
+@pytest.mark.parametrize("bad,reason", [
+    ("absent", "missing extrinsic"),
+    ("malformed", "invalid extrinsic"),
+    ("nonfinite", "invalid extrinsic"),
+    ("bad_last_row", "invalid extrinsic"),
+    ("reflection", "invalid extrinsic rotation"),
+    ("skew", "invalid extrinsic rotation"),
+    ("zero_height", "camera height not positive"),
+])
+def test_invalid_calibration_never_uses_lane_fit(bad, reason):
+    for lanes in ([], LANES):
+        anno = _anno("waymo", lanes=lanes)
+        if bad == "absent":
+            del anno["extrinsic"]
+        elif bad == "malformed":
+            anno["extrinsic"] = [[1.0], [1.0, 2.0]]
+        elif bad == "nonfinite":
+            anno["extrinsic"][2][3] = float("nan")
+        elif bad == "bad_last_row":
+            anno["extrinsic"][3][0] = 0.5
+        elif bad == "reflection":
+            anno["extrinsic"][0][0] = -1.0
+        elif bad == "skew":
+            anno["extrinsic"][0][1] = 0.01
+        elif bad == "zero_height":
+            anno["extrinsic"][2][3] = 0.0
+        stats = ConvertStats("openlane")
+        assert _frame(anno, (H, W), 8., stats, Counter()) is None
+        assert stats.skipped_frames == {reason: 1}

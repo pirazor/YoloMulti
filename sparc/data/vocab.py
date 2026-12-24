@@ -1,8 +1,8 @@
 """The fine traffic-sign vocabulary: the union of the sign names written by the converters.
 
 Names are prefixed with their source (``mtsd:regulatory--stop--g1``), so classes of different datasets are distinct
-unless an alias table merges them (:meth:`SignVocab.with_aliases`); each source is masked to its own names by the
-label mask, so an un-merged duplicate only costs a little data, never a wrong negative.
+unless an alias table merges them. Global fine-class supervision competes across sources. Review aliases for
+equivalent categories before combining datasets under that objective.
 """
 
 from __future__ import annotations
