@@ -10,7 +10,7 @@ draws them by weight (DDP-aware, one pass over each source's items before repeat
 
 from __future__ import annotations
 
-import math
+import json
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,13 +25,46 @@ from adas_mt.data.masks import pack_masks
 from sparc.data import virtual_camera as vc
 from sparc.data.geometry import lane_anchor_targets, project_ego
 from sparc.data.schema import (ATTR_FLIP, DA_CLASSES, LANE_MASK_CLASSES, LANE_ORDER_RANGE, LANE_ORDER_UNLABELLED,
-                               LANE_X_ANCHORS, LabelMask, Sample, flip_cam2ego)
+                               LANE_X_ANCHORS, Sample, flip_cam2ego)
 from sparc.data.vocab import SignVocab
 
 Y_LIMIT = 38.0  # metres; must stay below sparc.nn.decoder.Y_RANGE
 MASK_KEYS = ("agents", "box3d", "track", "elements", "el_attr", "el_sign", "topology", "depth", "da", "lane_geom",
              "lane_3d", "lane_order", "lane_dir", "lane_cont", "lane_type", "lane_mask")
 N_ORDER = 2 * LANE_ORDER_RANGE
+LANE_ROWS = 64  # dense interpolation grid for the image-space loss, independent of the decoder knot count
+
+
+def image_lane_target(points: np.ndarray, bounds: np.ndarray, hw: Sequence[int]) -> np.ndarray:
+    """Resample a warped polyline at uniform rows between its clipped endpoints.
+
+    Coordinates are normalized by W and H. All-NaN means no usable span. A lane leaving and
+    re-entering the frame has NaN x in the gap so the target never bridges it through the image.
+    """
+    empty = np.full((LANE_ROWS, 2), np.nan, dtype=np.float32)
+    xmin, ymin, xmax, ymax = bounds
+    y, ids, counts = np.unique(points[:, 1], return_inverse=True, return_counts=True)
+    if len(y) < 2 or xmin >= xmax or ymin >= ymax:
+        return empty
+    x = np.bincount(ids, weights=points[:, 0]) / counts
+    # Retain exact intersections with all four borders even for sparsely annotated curves.
+    candidates = [y, [ymin, ymax]]
+    dx = np.diff(x)
+    for edge in (xmin, xmax):
+        cross = (x[:-1] < edge) != (x[1:] < edge)
+        t = (edge - x[:-1][cross]) / dx[cross]
+        candidates.append(y[:-1][cross] + t * np.diff(y)[cross])
+    rows = np.concatenate(candidates)
+    u = np.interp(rows, y, x)
+    valid = ((rows >= max(ymin, y[0])) & (rows <= min(ymax, y[-1])) &
+             (u >= xmin - 1e-5) & (u <= xmax + 1e-5))
+    if not valid.any() or np.ptp(rows[valid]) < 1.0:
+        return empty
+    v = np.linspace(rows[valid].min(), rows[valid].max(), LANE_ROWS)
+    u = np.interp(v, y, x)
+    u[(u < xmin - 1e-5) | (u > xmax + 1e-5)] = np.nan
+    h, w = hw
+    return np.column_stack((u.clip(xmin, xmax) / w, v / h)).astype(np.float32)
 
 
 def order_to_class(order: int) -> int:
@@ -73,7 +106,7 @@ def augment_hsv(img: np.ndarray, rng: random.Random, h: float, s: float, v: floa
 class SparcDataset(Dataset):
     def __init__(self, root: str | Path, split: str, vocab: SignVocab, camera: vc.VirtualCamera = vc.VirtualCamera(),
                  augment: Optional[AugCfg] = None, anchors: np.ndarray = LANE_X_ANCHORS, seed: int = 0,
-                 limit: Optional[int] = None):
+                 limit: Optional[int] = None, image_lanes: bool = False):
         self.root, self.split, self.vocab, self.camera, self.aug, self.anchors = Path(root), split, vocab, camera, augment, anchors
         self.sample_dir = self.root / split / "samples"
         self.files = sorted(self.sample_dir.glob("*.npz"))
@@ -83,11 +116,17 @@ class SparcDataset(Dataset):
             self.files = [self.files[i] for i in np.unique(idx)]
         if not self.files:
             raise FileNotFoundError(f"no samples in {self.sample_dir}")
-        import json
-
         m = self.root / "manifest.json"
-        self.source = json.loads(m.read_text())["source"] if m.exists() else self.root.name
+        manifest = json.loads(m.read_text()) if m.exists() else {}
+        self.source = manifest.get("source", self.root.name)
+        if self.source == "openlane":
+            from sparc.data.converters.openlane import CAMERA_SOURCE
+
+            if manifest.get("camera_source") != CAMERA_SOURCE:
+                raise ValueError(f"{self.root}: stale OpenLane camera metadata. Rebuild train and validation samples "
+                                 "with the current OpenLane converter using camera extrinsics before training.")
         self.seed = seed
+        self.image_lanes = image_lanes
 
     def __len__(self) -> int:
         return len(self.files)
@@ -129,6 +168,10 @@ class SparcDataset(Dataset):
             raise FileNotFoundError(self.sample_dir / s.image)
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         A, flipped, K, T = self._affine(s, rng)
+        # Current camera mapping, scale, translation and flip preserve an axis-aligned rectangle.
+        h, w = s.hw
+        corners = vc.warp_points([[0, 0], [w - 1, h - 1]], A)
+        bounds = np.r_[np.maximum(corners.min(0), 0), np.minimum(corners.max(0), [W - 1, H - 1])]
         T_lift = flip_cam2ego(T) if flipped else T  # the (possibly height-jittered) mount, unmirrored
         out_img = vc.warp_image(img, A, (H, W))
         if self.aug is not None:
@@ -155,7 +198,10 @@ class SparcDataset(Dataset):
         lane_vis = np.zeros((L, A_n), dtype=bool)
         lane_attr = np.full((L, 4), -1, dtype=np.int64)  # order class, dir, cont, type
         lane_weak = np.zeros(L, dtype=bool)
+        lane_rows = np.empty((L, LANE_ROWS, 2), dtype=np.float32) if self.image_lanes else None
         for j, lane in enumerate(s.lanes):
+            if self.image_lanes:
+                lane_rows[j] = image_lane_target(vc.warp_points(lane.points, A), bounds, (H, W))
             y, z, vis = lane_anchor_targets(lane, s.K, T_lift, self.anchors)
             if vis.any():  # the lane must also be inside the output image to count as visible there
                 xyz = np.stack([self.anchors, np.nan_to_num(y), np.nan_to_num(z)], 1)
@@ -171,6 +217,10 @@ class SparcDataset(Dataset):
             lane_attr[j] = (order_to_class(order), lane.direction, lane.continuity, lane.ltype)
             lane_weak[j] = lane.weak
         keep_l = lane_vis.any(1)
+        if self.image_lanes:
+            # Above the nominal horizon or beyond the metric range, the 2D labels are still valid.
+            # A pseudo-lift within the metric visibility margin must not invent an off-screen lane.
+            keep_l = np.isfinite(lane_rows[:, 0, 1]) | (keep_l & lm.lane_3d & (s.calib == "measured"))
         # masks (packed, then warped with nearest; 255 = ignore outside the source image)
         da = _read_mask(self.sample_dir / s.da_mask) if s.da_mask and lm.da else None
         ll = _read_mask(self.sample_dir / s.lane_mask) if s.lane_mask and lm.lane_mask else None
@@ -180,6 +230,7 @@ class SparcDataset(Dataset):
             "image": torch.from_numpy(np.ascontiguousarray(out_img.transpose(2, 0, 1))),  # uint8 (3, H, W)
             "K": torch.tensor(K, dtype=torch.float32), "cam2ego": torch.tensor(T, dtype=torch.float32),
             "mask": torch.from_numpy(packed),
+            "valid_bounds": torch.tensor(bounds / [W, H, W, H], dtype=torch.float32),
             "boxes": torch.tensor(_cxcywh_norm(boxes, W, H), dtype=torch.float32), "cls": torch.tensor(cls, dtype=torch.long),
             "box3d": torch.tensor(box3d, dtype=torch.float32), "track_id": torch.tensor(s.track_id[keep], dtype=torch.long),
             "el_boxes": torch.tensor(_cxcywh_norm(el_boxes, W, H), dtype=torch.float32),
@@ -188,6 +239,7 @@ class SparcDataset(Dataset):
             "lane_y": torch.tensor(lane_y[keep_l]), "lane_z": torch.tensor(lane_z[keep_l]),
             "lane_vis": torch.tensor(lane_vis[keep_l]), "lane_attr": torch.tensor(lane_attr[keep_l]),
             "lane_weak": torch.tensor(lane_weak[keep_l]),
+            **({"lane_rows": torch.from_numpy(lane_rows[keep_l])} if self.image_lanes else {}),
             "label_mask": {k: bool(getattr(lm, k)) for k in MASK_KEYS},
             "cls_vocab": torch.tensor(lm.vocab_mask()), "el_vocab": torch.tensor(lm.el_vocab_mask()),
             "nominal": s.calib == "nominal", "flipped": flipped,
@@ -235,6 +287,10 @@ def collate(items: List[Dict]) -> Dict:
     }
     for k in LIST_KEYS:
         out[k] = [it[k] for it in items]
+    if "valid_bounds" in items[0]:
+        out["valid_bounds"] = torch.stack([it["valid_bounds"] for it in items])
+    if "lane_rows" in items[0]:
+        out["lane_rows"] = [it["lane_rows"] for it in items]
     return out
 
 

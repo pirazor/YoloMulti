@@ -1,6 +1,7 @@
 """Backbone candidates for the Phase-0 bake-off, all with one output contract.
 
-``Backbone(x)`` takes an ImageNet-normalised RGB batch (B, 3, H, W) with H, W multiples of 32 and returns
+``Backbone(x)`` takes an RGB batch (B, 3, H, W), scaled to [0,1] for YOLO26 or ImageNet-normalised for timm,
+with H, W multiples of 32 and returns
 ``{"p2": (B, 64, H/4, W/4), "p3": (B, C3, H/8, W/8), "p4": (B, C4, H/16, W/16), "p5": (B, C5, H/32, W/32)}``;
 ``out_channels`` gives C3..C5. P2 is the high-resolution path for lane / drivable-area detail and for stereo
 matching.
@@ -107,14 +108,18 @@ class YoloBackbone(nn.Module):
         from ultralytics.nn.tasks import DetectionModel
 
         model = DetectionModel(spec["cfg"], nc=10, verbose=False)
+        self.layers = nn.ModuleList(list(model.model)[: self.TAPS[-1] + 1])
         if pretrained:
             from ultralytics.nn.tasks import load_checkpoint
 
             src, _ = load_checkpoint(spec["cfg"].replace(".yaml", ".pt"))
-            model.load_state_dict(src.float().state_dict(), strict=False)
-        self.layers = nn.ModuleList(list(model.model)[: self.TAPS[-1] + 1])
+            # The source has an 80-class detector. Only the shared trunk must match, exactly.
+            trunk = nn.ModuleList(list(src.float().model)[: len(self.layers)])
+            self.layers.load_state_dict(trunk.state_dict(), strict=True)
+        self.layers.eval()  # a shape probe must not update running statistics on a blank image
         with torch.no_grad():
             outs = self._run(torch.zeros(1, 3, 64, 64))
+        self.layers.train(self.training)
         self.p2 = ConvBNAct(outs[0].shape[1], P2_CH, 1)
         self.out_channels = [o.shape[1] for o in outs[1:]]
 

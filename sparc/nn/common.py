@@ -58,7 +58,8 @@ def l2_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
 
 
 def inverse_sigmoid(x: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
-    x = x.clamp(eps, 1 - eps)
+    # 1 - eps rounds to one in FP16/BF16, leading to infinite reference logits.
+    x = x.float().clamp(eps, 1 - eps)
     return torch.log(x / (1 - x))
 
 

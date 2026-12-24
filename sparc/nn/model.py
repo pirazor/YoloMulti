@@ -16,8 +16,9 @@ from typing import Dict, Optional, Sequence
 import torch
 import torch.nn as nn
 
-from sparc.data.schema import DA_CLASSES, LANE_ORDER_RANGE, LANE_X_ANCHORS
+from sparc.data.schema import DA_CLASSES, EL_LIGHT, EL_SIGN, LANE_ORDER_RANGE, LANE_X_ANCHORS
 from sparc.nn.backbone import build_backbone
+from sparc.nn.backbones_spec import BACKBONES
 from sparc.nn.bev import BEVGrid, BEVHead
 from sparc.nn.common import Normalize, l2_normalize
 from sparc.nn.decoder import DecoderCfg, TypedQueryDecoder
@@ -41,6 +42,8 @@ class SparcCfg:
     bev_ipm: bool = True
     stereo: bool = False
     max_disp: int = 192
+    cheap_fusion: bool = False
+    norm_mode: str = "auto"
     lane_aux: bool = True  # training-only lane-marking mask head (not exported)
 
 
@@ -48,11 +51,17 @@ class SparcNet(nn.Module):
     def __init__(self, cfg: SparcCfg = SparcCfg()):
         super().__init__()
         self.cfg = cfg
-        self.norm = Normalize()
+        mode = cfg.norm_mode
+        if mode == "auto":
+            mode = "rgb" if BACKBONES.get(cfg.backbone, {}).get("kind") == "yolo" else "imagenet"
+        if mode not in ("rgb", "imagenet"):
+            raise ValueError(f"Unsupported normalization {cfg.norm_mode!r}")
+        self.norm = nn.Identity() if mode == "rgb" else Normalize()
+        self.needs_detail = cfg.decoder.image_lanes or cfg.decoder.local_elements > 0
         self.backbone = build_backbone(cfg.backbone, cfg.imgsz, cfg.pretrained)
         self.encoder = HybridEncoder(self.backbone.out_channels, cfg.decoder.d, cfg.enc_depth, cfg.enc_expansion)
         self.decoder = TypedQueryDecoder(cfg.decoder, levels=3)
-        self.da_head = DenseHead(len(DA_CLASSES), cfg.decoder.d)
+        self.da_head = DenseHead(len(DA_CLASSES), cfg.decoder.d, cheap=cfg.cheap_fusion)
         self.lane_aux = DenseHead(2, cfg.decoder.d) if cfg.lane_aux else None
         self.stereo = StereoHead(cfg.max_disp) if cfg.stereo else None
         self.bev = BEVHead(cfg.decoder.d, splat=cfg.bev_splat, ipm=cfg.bev_ipm) if cfg.bev else None
@@ -68,12 +77,16 @@ class SparcNet(nn.Module):
         enc = self.encoder([feats["p3"], feats["p4"], feats["p5"]])
         if until == "encoder":
             return {"p2": feats["p2"], "e3": enc[0], "e4": enc[1], "e5": enc[2]}
-        out = self.decoder(enc, K, cam2ego, tuple(image.shape[-2:]))
+        # One pre-logit map feeds local proposals, sparse readouts and road segmentation.
+        detail = self.da_head.features(feats["p2"], enc[0]) if self.needs_detail or until == "full" else None
+        out = self.decoder(enc, K, cam2ego, tuple(image.shape[-2:]), detail=detail)
         if until == "decoder":
             return out
         if self.training:
             out["enc_feats"] = enc  # for the distillation hook (stride 8 / 16 / 32)
-        out["da_logits"] = self.da_head(feats["p2"], enc[0])
+        out["da_logits"] = self.da_head.classify(detail)
+        if not self.training and self.cfg.decoder.n_sign == 0:
+            out["el_sign_logits"] = out["el_sign_logits"][..., :0]
         if self.lane_aux is not None and self.training:
             out["lane_mask_logits"] = self.lane_aux(feats["p2"], enc[0])
         if self.stereo is not None and image_right is not None:
@@ -132,7 +145,8 @@ class SparcDeploy(nn.Module):
     Outputs: ``agents`` (B, N, 14) = :data:`AGENT_COLUMNS` (pixels of the network input, ego metres),
     ``agent_emb`` (B, N, 64), ``elements`` (B, M, 10) = :data:`ELEMENT_COLUMNS`, ``lane_pts`` (B, L, A, 2) = lateral
     offset y and height z (m) at :data:`LANE_X_ANCHORS`, ``lane_vis`` (B, L, A) probabilities, ``lane_meta``
-    (B, L, 9) = :data:`LANE_META_COLUMNS`, ``da`` (B, H, W) int32 class map, then ``depth`` / ``bev`` when present."""
+    (B, L, 9) = :data:`LANE_META_COLUMNS`, ``da`` (B, H, W) int32 class map, then ``depth`` / ``bev`` when present.
+    Image lane models append ``image_lanes`` (B, L, 12, 3) normalized x, y and visibility probability."""
 
     def __init__(self, net: SparcNet, until: str = "full"):
         super().__init__()
@@ -153,6 +167,8 @@ class SparcDeploy(nn.Module):
                 names.append("depth")
             if self.net.bev is not None:
                 names.append("bev")
+        if self.net.cfg.decoder.image_lanes:
+            names.append("image_lanes")
         return names
 
     def forward(self, *args):
@@ -183,7 +199,14 @@ class SparcDeploy(nn.Module):
         el_xyxy, _ = _xyxy(out["el_boxes"], w, h)
         el_score, el_cls = out["el_logits"].sigmoid().max(-1)
         attr_id, attr_p = _top1(out["el_attr_logits"])
-        sign_id, sign_p = _top1(out["el_sign_logits"])
+        attr_id = torch.where(el_cls == EL_LIGHT, attr_id, -1.0)
+        attr_p = torch.where(el_cls == EL_LIGHT, attr_p, 0.0)
+        if self.net.cfg.decoder.n_sign:
+            sign_id, sign_p = _top1(out["el_sign_logits"])
+            sign_id = torch.where(el_cls == EL_SIGN, sign_id, -1.0)
+            sign_p = torch.where(el_cls == EL_SIGN, sign_p, 0.0)
+        else:
+            sign_id, sign_p = torch.full_like(el_score, -1.), torch.zeros_like(el_score)
         elements = torch.cat([el_xyxy, el_score[..., None], el_cls[..., None].to(image.dtype), attr_id[..., None],
                               attr_p[..., None], sign_id[..., None], sign_p[..., None]], -1)
         lane_pts = torch.stack([out["lane_y"], out["lane_z"]], -1)
@@ -200,6 +223,9 @@ class SparcDeploy(nn.Module):
                 res.append(out["depth"])
             if self.net.bev is not None:
                 res.append(out["bev"])
+        if self.net.cfg.decoder.image_lanes:
+            rows = out["rows"]
+            res.append(torch.cat((rows[..., :2], rows[..., 2:].sigmoid()), dim=-1))
         return tuple(res)
 
 

@@ -100,7 +100,7 @@ def test_convert(root, tmp_path, capsys):
                    "ego road class Barrier: 1", "lane shaded area: 1", "road painting: 1"):
         assert reason in text, reason
     s = Sample.load(out / "train" / "samples" / "000001.npz")
-    assert s.source == "zod" and s.licence == "bsd" and s.calib == "measured" and s.hw == (H, W)
+    assert s.source == "zod" and s.licence == "CC-BY-SA-4.0" and s.calib == "measured" and s.hw == (H, W)
     assert s.K.tolist() == K_FILE
     assert s.cam2ego[:3, :3].tolist() == [r[:3] for r in EXTR[:3]] and s.cam2ego[:3, 3].tolist() == [0.0, 0.0, 1.55]
     assert s.boxes2d.tolist() == [[10, 20, 30, 40], [40, 20, 50, 45], [60, 20, 65, 45], [70, 30, 80, 40]]

@@ -3,13 +3,11 @@
 * Road users and traffic elements: Hungarian matching (class cost + L1 + GIoU), DEIM's matchability-aware
   classification loss (MAL, the IoU of the matched box as the target quality), L1 + GIoU on the boxes, 3D state and
   element attribute / fine sign losses on the matched queries. Classification negatives are restricted to the
-  classes the source labels exhaustively (``cls_vocab`` / ``el_vocab``: Null-BCE); the fine sign loss is restricted
-  to the vocabulary of the target's own source (names share a prefix), so a sign of another dataset is never a
-  negative.
-* Lanes: Hungarian matching in the ego frame (L1 on the lateral offset at the ground-truth-visible anchors +
-  existence), then L1 on ``y`` and ``z`` (``z`` down-weighted when the sample's camera is nominal, since its lift
-  assumes a flat road), BCE on per-anchor visibility and on existence, CE on the attributes (down-weighted when
-  the attribute is a rule-derived weak label).
+  classes the source labels exhaustively. Fine-sign CE uses the global deployment vocabulary with
+  global_sign enabled. The older source-specific objective remains available for comparison.
+* Lanes: one Hungarian assignment for existence, attributes, metric geometry and optional image-space curves.
+  The image branch supervises endpoints, positions at predicted rows, and row visibility. Uncalibrated
+  pseudo-metric targets are down-weighted when direct image labels are available.
 * Dense: masked CE + Dice on the drivable area, masked CE + focal Tversky on the lane-marking mask (both ignore 255,
   which is what an unlabelled task unpacks to).
 * Auxiliary: the same query losses on every decoder layer and on the encoder's dense proposals (query selection).
@@ -21,7 +19,7 @@ procedure that sets them.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -32,8 +30,9 @@ from scipy.optimize import linear_sum_assignment
 
 from adas_mt.data.masks import unpack_masks
 from adas_mt.nn.loss import masked_ce, masked_dice, masked_focal_tversky
-from sparc.data.schema import AGENT_CLASSES, DA_CLASSES, LANE_MASK_CLASSES
+from sparc.data.schema import AGENT_CLASSES, DA_CLASSES, EL_SIGN, LANE_MASK_CLASSES
 from sparc.nn.boxes import cxcywh_to_xyxy, elementwise_giou, elementwise_iou, pairwise_giou
+from sparc.nn.detail_losses import center_focal, lane_image_cost, lane_image_losses
 
 
 @dataclass
@@ -62,14 +61,25 @@ class LossGains:
     match_lane_y: float = 1.0
     match_lane_exist: float = 1.0
     mal_gamma: float = 1.5
+    mal_detach: bool = False   # detach the negative MAL weight as in DEIM
+    global_sign: bool = False  # supervise the full fine-sign vocabulary used by the deploy graph
+    center: float = 0.25
+    lane_span: float = 5.0
+    lane_row: float = 10.0
+    lane_row_vis: float = 1.0
+    match_lane_image: float = 5.0
+    nominal_metric: float = 0.1
 
 
-def mal_loss(logits: torch.Tensor, quality: torch.Tensor, valid: torch.Tensor, gamma: float) -> torch.Tensor:
+def mal_loss(logits: torch.Tensor, quality: torch.Tensor, valid: torch.Tensor, gamma: float,
+             detach: bool = False) -> torch.Tensor:
     """Matchability-aware loss (DEIM) summed over valid entries.
 
     ``quality`` (N, C): 0 for negatives, the matched IoU (in (0, 1]) for the positive class of a matched query;
     ``valid`` (N, C) masks out classes the sample does not label."""
     p = logits.sigmoid()
+    if detach:
+        p = p.detach()
     pos = quality > 0
     q = quality.clamp(min=0) ** gamma
     loss_pos = -(q * F.logsigmoid(logits) + (1 - q) * F.logsigmoid(-logits))
@@ -80,7 +90,8 @@ def mal_loss(logits: torch.Tensor, quality: torch.Tensor, valid: torch.Tensor, g
 
 def _hungarian(cost: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
     c = cost.detach().float().cpu().numpy()
-    c = np.nan_to_num(c, nan=1e6, posinf=1e6, neginf=-1e6)
+    if not np.isfinite(c).all():
+        raise FloatingPointError("non-finite Hungarian matching cost")
     return linear_sum_assignment(c)
 
 
@@ -89,6 +100,7 @@ class Criterion(nn.Module):
         """``sign_prefix``: per fine-sign class, an integer id of its source prefix (names ``<src>:<name>``)."""
         super().__init__()
         self.g = gains
+        self.n_sign = len(sign_prefix) if sign_prefix is not None else None
         self.register_buffer("sign_prefix", torch.tensor(list(sign_prefix) if sign_prefix else [0], dtype=torch.long),
                              persistent=False)
 
@@ -108,14 +120,21 @@ class Criterion(nn.Module):
         return _hungarian(cost)
 
     @torch.no_grad()
-    def match_lanes(self, lane_y: torch.Tensor, exist_logits: torch.Tensor, gt_y: torch.Tensor, gt_vis: torch.Tensor):
-        """lane_y (L, A), exist (L,), gt_y (M, A) with NaN outside gt_vis (M, A) -> (pred idx, gt idx)."""
+    def match_lanes(self, lane_y: torch.Tensor, exist_logits: torch.Tensor, gt_y: torch.Tensor, gt_vis: torch.Tensor,
+                    rows=None, gt_rows=None, trusted_metric: bool = True):
+        """Use image geometry for 2D annotations and add metric matching for calibrated 3D targets."""
         if len(gt_y) == 0:
             return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
         d = (lane_y[:, None, :] - torch.nan_to_num(gt_y)[None]).abs() * gt_vis[None].float()  # (L, M, A)
         cost_y = d.sum(-1) / gt_vis.sum(-1).clamp(min=1)[None]
         cost_exist = 1 - exist_logits.sigmoid()[:, None]
-        return _hungarian(self.g.match_lane_y * cost_y + self.g.match_lane_exist * cost_exist)
+        cost = self.g.match_lane_y * cost_y
+        if rows is not None:
+            if not trusted_metric:
+                # Retain metric matching only for columns where the image span is unavailable.
+                cost = cost * ~torch.isfinite(gt_rows[:, 0, 1])[None]
+            cost = cost + self.g.match_lane_image * lane_image_cost(rows, gt_rows)
+        return _hungarian(cost + self.g.match_lane_exist * cost_exist)
 
     # ------------------------------------------------------------------ query losses (one decoder output)
     def _box_losses(self, out: Dict, batch: Dict, prefix: str, key_logits: str, key_boxes: str, gt_boxes_key: str,
@@ -147,7 +166,7 @@ class Criterion(nn.Module):
             matched_g.append(gi_t)
             n_pos += len(pi)
         n_pos_t = max(n_pos, 1)
-        cls_loss = mal_loss(logits, quality, valid, g.mal_gamma) / n_pos_t
+        cls_loss = mal_loss(logits, quality, valid, g.mal_gamma, g.mal_detach) / n_pos_t
         l1_loss = torch.cat(l1).sum() / n_pos_t if l1 else logits.sum() * 0.0
         giou_loss = torch.cat(giou).sum() / n_pos_t if giou else logits.sum() * 0.0
         items[f"{prefix}cls"] = cls_loss
@@ -189,45 +208,70 @@ class Criterion(nn.Module):
                     if ok.any():
                         attr_l.append(F.cross_entropy(out["el_attr_logits"][b, pi][ok], t[ok], reduction="sum"))
                         n_attr += int(ok.sum())
-                if lm["el_sign"][b]:
+                if lm["el_sign"][b] and self.n_sign != 0:
                     t = batch["el_sign"][b].to(out["el_sign_logits"].device)[gi]
-                    ok = t >= 0
+                    ok = (t >= 0) & (batch["el_cls"][b].to(t.device)[gi] == EL_SIGN)
                     if ok.any():
                         logits = out["el_sign_logits"][b, pi][ok]
-                        same_src = self.sign_prefix[None, :] == self.sign_prefix[t[ok]][:, None]  # (n, V)
-                        logits = logits.masked_fill(~same_src, float("-inf"))
+                        if not self.g.global_sign and self.n_sign is not None:
+                            same_src = self.sign_prefix[None, :] == self.sign_prefix[t[ok]][:, None]
+                            logits = logits.masked_fill(~same_src, float("-inf"))
                         sign_l.append(F.cross_entropy(logits, t[ok], reduction="sum"))
                         n_sign += int(ok.sum())
             items[f"{prefix}el_attr"] = torch.stack(attr_l).sum() / max(n_attr, 1) if attr_l else out["el_attr_logits"].sum() * 0.0
             items[f"{prefix}el_sign"] = torch.stack(sign_l).sum() / max(n_sign, 1) if sign_l else out["el_sign_logits"].sum() * 0.0
         return fn
 
-    def _lane_losses(self, out: Dict, batch: Dict, prefix: str, items: Dict) -> None:
+    def _lane_losses(self, out: Dict, batch: Dict, prefix: str, items: Dict, lane_matches=None) -> None:
         g = self.g
         lane_y, lane_z = out["lane_y"], out["lane_z"]
         vis_logits, exist_logits = out["lane_vis_logits"], out["lane_exist_logits"]
         B, L, A = lane_y.shape
         use = batch["label_mask"]["lane_geom"]
-        ly, lz, lvis, lexist, lattr = [], [], [], [], []
-        n_pts, n_lanes = 0, 0
+        ly, lz, lvis, lattr = [], [], [], []
+        matched_rows, matched_targets = [], []
+        n_pts, n_vis = lane_y.new_zeros(()), lane_y.new_zeros(())
+        n_lanes = 0
+        has_rows = "rows" in out
+        if has_rows and "lane_rows" not in batch:
+            raise ValueError("Image lane predictions require SparcDataset(image_lanes=True)")
+        dual = has_rows or lane_matches is not None
         exist_target = torch.zeros_like(exist_logits)
         for b in range(B):
             if not use[b]:
                 continue
             gt_y, gt_vis = batch["lane_y"][b].to(lane_y.device), batch["lane_vis"][b].to(lane_y.device)
-            pi, gi = self.match_lanes(lane_y[b], exist_logits[b], gt_y, gt_vis)
+            nominal = bool(batch["nominal"][b])
+            trusted = dual and not nominal and bool(batch["label_mask"]["lane_3d"][b])
+            gt_rows = batch["lane_rows"][b].to(lane_y.device) if has_rows else None
+            if has_rows:
+                pi, gi = self.match_lanes(lane_y[b], exist_logits[b], gt_y, gt_vis, out["rows"][b], gt_rows, trusted)
+                if lane_matches is not None:
+                    lane_matches[b] = (pi, gi)
+            elif lane_matches is not None:
+                # Without image predictions, auxiliary layers cannot match image-only lanes independently.
+                pi, gi = lane_matches[b]
+            else:
+                pi, gi = self.match_lanes(lane_y[b], exist_logits[b], gt_y, gt_vis)
             n_lanes += L
             if len(pi) == 0:
                 continue
             pi_t, gi_t = torch.as_tensor(pi, device=lane_y.device), torch.as_tensor(gi, device=lane_y.device)
+            if has_rows:
+                matched_rows.append(out["rows"][b, pi_t])
+                matched_targets.append(gt_rows[gi_t])
             exist_target[b, pi_t] = 1.0
             v = gt_vis[gi_t].float()
             gy, gz = torch.nan_to_num(gt_y[gi_t]), torch.nan_to_num(batch["lane_z"][b].to(lane_y.device)[gi_t])
-            ly.append(((lane_y[b, pi_t] - gy).abs() * v).sum())
-            zw = g.nominal_z if bool(batch["nominal"][b]) else 1.0
-            lz.append(((lane_z[b, pi_t] - gz).abs() * v).sum() * zw)
-            lvis.append(F.binary_cross_entropy_with_logits(vis_logits[b, pi_t], v, reduction="sum"))
-            n_pts += int(v.sum())
+            mw = g.nominal_metric if dual and not trusted else 1.0
+            zw = g.nominal_z if nominal else 1.0
+            ly.append(((lane_y[b, pi_t] - gy).abs() * v).sum() * mw)
+            lz.append(((lane_z[b, pi_t] - gz).abs() * v).sum() * mw * zw)
+            has_metric = v.bool().any(-1, keepdim=True)
+            vis_loss = F.binary_cross_entropy_with_logits(vis_logits[b, pi_t], v, reduction="none")
+            lvis.append((vis_loss * has_metric).sum() * mw)
+            n_pts += v.sum()
+            n_vis += A * has_metric.sum()
             # attributes: order / dir / cont / type (CE, -1 ignored), weak lanes down-weighted
             attr = batch["lane_attr"][b].to(lane_y.device)[gi_t]
             weak = batch["lane_weak"][b].to(lane_y.device)[gi_t]
@@ -242,9 +286,15 @@ class Criterion(nn.Module):
                     ce = F.cross_entropy(out[key][b, pi_t][ok], t[ok], reduction="none")
                     lattr.append((ce * wts[ok]).sum() / max(int(ok.sum()), 1))
         zero = lane_y.sum() * 0.0
-        items[f"{prefix}lane_y"] = torch.stack(ly).sum() / max(n_pts, 1) if ly else zero
-        items[f"{prefix}lane_z"] = torch.stack(lz).sum() / max(n_pts, 1) if lz else zero
-        items[f"{prefix}lane_vis"] = torch.stack(lvis).sum() / max(n_pts, 1) if lvis else zero
+        items[f"{prefix}lane_y"] = torch.stack(ly).sum() / n_pts.clamp_min(1) if ly else zero
+        items[f"{prefix}lane_z"] = torch.stack(lz).sum() / n_pts.clamp_min(1) if lz else zero
+        items[f"{prefix}lane_vis"] = torch.stack(lvis).sum() / n_vis.clamp_min(1) if lvis else zero
+        if has_rows:
+            # Empty ranks must still participate in distributed normalization.
+            pred = torch.cat(matched_rows) if matched_rows else out["rows"].flatten(0, 1)[:0]
+            target = torch.cat(matched_targets) if matched_targets else pred.new_empty((0, 2, 2))
+            row_items = lane_image_losses(pred, target, batch["image"].shape[-2:])
+            items.update({prefix + k: v for k, v in row_items.items()})
         if n_lanes:
             m = use.to(exist_logits.device)
             items[f"{prefix}lane_exist"] = F.binary_cross_entropy_with_logits(exist_logits[m], exist_target[m], reduction="sum") / n_lanes
@@ -252,37 +302,27 @@ class Criterion(nn.Module):
             items[f"{prefix}lane_exist"] = zero
         items[f"{prefix}lane_attr"] = torch.stack(lattr).mean() if lattr else zero
 
-    def query_losses(self, out: Dict, batch: Dict, prefix: str = "") -> Dict[str, torch.Tensor]:
+    def query_losses(self, out: Dict, batch: Dict, prefix: str = "", lane_matches=None) -> Dict[str, torch.Tensor]:
         items: Dict[str, torch.Tensor] = {}
         self._box_losses(out, batch, prefix, "logits", "boxes", "boxes", "cls", "cls_vocab", "agents", items,
                          extra=self._agent_extras(out, batch, items, prefix))
         self._box_losses(out, batch, prefix + "el_", "el_logits", "el_boxes", "el_boxes", "el_cls", "el_vocab",
                          "elements", items, extra=self._element_extras(out, batch, items, prefix))
-        self._lane_losses(out, batch, prefix, items)
+        self._lane_losses(out, batch, prefix, items, lane_matches)
         return items
 
     def enc_losses(self, out: Dict, batch: Dict) -> Dict[str, torch.Tensor]:
-        """Query-selection loss on the encoder's dense proposals: agents and elements as one 10-class problem."""
+        """A token selected by both groups sees each class logit exactly once, in its own group."""
         n_cls = len(AGENT_CLASSES)
-        B = out["enc_logits"].shape[0]
-        joint = {"logits": out["enc_logits"], "boxes": out["enc_box"]}
-        gt_boxes, gt_cls, vocab, use = [], [], [], []
-        for b in range(B):
-            lm = batch["label_mask"]
-            bx, cl = [], []
-            if lm["agents"][b]:
-                bx.append(batch["boxes"][b])
-                cl.append(batch["cls"][b])
-            if lm["elements"][b]:
-                bx.append(batch["el_boxes"][b])
-                cl.append(batch["el_cls"][b] + n_cls)
-            gt_boxes.append(torch.cat(bx) if bx else torch.zeros((0, 4)))
-            gt_cls.append(torch.cat(cl) if cl else torch.zeros((0,), dtype=torch.long))
-            vocab.append(torch.cat([batch["cls_vocab"][b] & lm["agents"][b], batch["el_vocab"][b] & lm["elements"][b]]))
-            use.append(bool(lm["agents"][b] or lm["elements"][b]))
-        jb = {"label_mask": {"joint": torch.tensor(use)}, "jboxes": gt_boxes, "jcls": gt_cls, "jvocab": torch.stack(vocab)}
+        na, ne = (idx.shape[1] for idx in out["topk"])
+        agent_logits, el_logits = out["enc_logits"].split([na, ne], dim=1)
+        agent_boxes, el_boxes = out["enc_box"].split([na, ne], dim=1)
+        proposals = {"logits": agent_logits[..., :n_cls], "boxes": agent_boxes,
+                     "el_logits": el_logits[..., n_cls:], "el_boxes": el_boxes}
         items: Dict[str, torch.Tensor] = {}
-        self._box_losses(joint, jb, "enc_", "logits", "boxes", "jboxes", "jcls", "jvocab", "joint", items)
+        self._box_losses(proposals, batch, "enc_", "logits", "boxes", "boxes", "cls", "cls_vocab", "agents", items)
+        self._box_losses(proposals, batch, "enc_el_", "el_logits", "el_boxes", "el_boxes", "el_cls", "el_vocab",
+                         "elements", items)
         return items
 
     def dense_losses(self, out: Dict, batch: Dict) -> Dict[str, torch.Tensor]:
@@ -298,15 +338,20 @@ class Criterion(nn.Module):
     # ------------------------------------------------------------------ total
     def forward(self, out: Dict, batch: Dict) -> Tuple[torch.Tensor, Dict[str, float]]:
         g = self.g
-        items = self.query_losses(out, batch)
+        lane_matches = {} if "rows" in out else None
+        items = self.query_losses(out, batch, lane_matches=lane_matches)
         total = self._weighted(items, "")
+        if "center_logits" in out:
+            items["center"] = center_focal(out["center_logits"], batch)
+            total = total + g.center * items["center"]
         for i, aux in enumerate(out.get("aux", [])):
-            aux_items = self.query_losses(aux, batch, prefix=f"aux{i}_")
+            aux_items = self.query_losses(aux, batch, prefix=f"aux{i}_", lane_matches=lane_matches)
             total = total + g.aux * self._weighted(aux_items, f"aux{i}_")
             items.update(aux_items)
         if "enc_logits" in out:
             enc = self.enc_losses(out, batch)
             total = total + g.enc * (g.cls * enc["enc_cls"] + g.box_l1 * enc["enc_l1"] + g.giou * enc["enc_giou"])
+            total = total + g.enc * (g.el_cls * enc["enc_el_cls"] + g.box_l1 * enc["enc_el_l1"] + g.giou * enc["enc_el_giou"])
             items.update(enc)
         if "da_logits" in out:
             dense = self.dense_losses(out, batch)
@@ -315,7 +360,9 @@ class Criterion(nn.Module):
                 total = total + g.lane_mask * (dense["ll_ce"] + dense["ll_tversky"])
             items.update(dense)
         items["total"] = total
-        return total, {k: float(v.detach()) for k, v in items.items()}
+        # One synchronization for scalar logging across all decoder layers.
+        values = torch.stack([v.detach() for v in items.values()]).tolist()
+        return total, dict(zip(items, values))
 
     def _weighted(self, items: Dict[str, torch.Tensor], p: str) -> torch.Tensor:
         g = self.g
@@ -323,7 +370,9 @@ class Criterion(nn.Module):
                 + g.el_cls * items[f"{p}el_cls"] + g.box_l1 * items[f"{p}el_l1"] + g.giou * items[f"{p}el_giou"]
                 + g.el_attr * items[f"{p}el_attr"] + g.el_sign * items[f"{p}el_sign"]
                 + g.lane_y * items[f"{p}lane_y"] + g.lane_z * items[f"{p}lane_z"] + g.lane_vis * items[f"{p}lane_vis"]
-                + g.lane_exist * items[f"{p}lane_exist"] + g.lane_attr * items[f"{p}lane_attr"])
+                + g.lane_exist * items[f"{p}lane_exist"] + g.lane_attr * items[f"{p}lane_attr"]
+                + g.lane_span * items.get(f"{p}lane_span", 0.) + g.lane_row * items.get(f"{p}lane_row", 0.)
+                + g.lane_row_vis * items.get(f"{p}lane_row_vis", 0.))
 
 
 def sign_prefix_ids(names: Sequence[str]) -> List[int]:

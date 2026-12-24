@@ -5,6 +5,9 @@ road users (8 classes) and traffic elements (lights with colour, signs with a fi
 3D polylines in the ego frame with order / direction / continuity / type, and the drivable area. It is the first
 milestone that must beat the current `adas_mt` model on every output they share (`plan.md` section 4).
 
+For the compact YOLO26s variant with stride-four proposals and an additional image-space lane output,
+see [Stage A detail model](detail.md). The rest of this page describes the original model unless specified.
+
 ## Pipeline
 
 ```
@@ -54,8 +57,8 @@ first and read the summary. `docs/sparc/plan.md` section 3 lists what each sourc
 4. The drivable-area and lane-marking masks are packed into one uint8 map (`adas_mt.data.masks`) and warped with
    nearest interpolation; the border is 255 (ignore), an unlabelled task unpacks to 255 everywhere.
 5. The sample's label mask and class vocabularies travel with it: the criterion computes each loss only where the
-   source labels it, and classification negatives only over the classes the source annotates (Null-BCE). The fine
-   sign loss is restricted to the vocabulary of the target's own dataset (names are prefixed `mtsd:`, `tt100k:`, ...).
+   source labels it, and classification negatives only over the classes the source annotates (Null-BCE). The original
+   sign loss is restricted to its source vocabulary. The detail configuration trains against the global vocabulary.
 
 Sources are mixed by the manifest's weights (`WeightedSourceSampler`: every item of a source is seen once before any
 repeat; DDP ranks get disjoint slices).
@@ -83,8 +86,8 @@ repeat; DDP ranks get disjoint slices).
 | `<src>/bdd10_mAP50(-95)` | the 10-class BDD100K benchmark (agents + elements), on sources that label both |
 | `<src>/light_color_acc`, `sign_top1`, `el_recall50` | attribute / fine class of elements matched to GT by IoU >= 0.5 |
 | `<src>/da_mIoU`, `da_IoU_fg`, `da_IoU_<class>` | drivable area in the network frame (padding ignored) |
-| `<src>/lane_F1`, `lane_P`, `lane_R`, `lane_order_acc`, `lane_dir_acc` | CULane protocol (30 px at 1640 px width, IoU >= 0.5) on the projected 3D lanes; attributes on matched, non-weak lanes |
-| `fitness` | weighted mean of the `fitness:` keys of the config, each averaged over the sources that report it; selects `best.pt` |
+| `<src>/lane_F1`, `lane_P`, `lane_R`, `lane_order_acc`, `lane_dir_acc` | Internal raster overlap at 30 px per 1640 px width and IoU >= 0.5, using image curves if enabled or projected metric lanes otherwise. Use the official evaluator for leaderboard comparisons. |
+| `fitness` | Weighted mean of required metrics for selecting `best.pt`. Use source-qualified names for exact comparisons. |
 
 `results.csv` holds one row per epoch with every key; `run.yaml` the effective configuration; `signs.json` the
 sign vocabulary the checkpoint was trained with (needed to evaluate it on other manifests).
@@ -92,8 +95,7 @@ sign vocabulary the checkpoint was trained with (needed to evaluate it on other 
 ## Acceptance (plan.md, stage A) and what is still open
 
 Acceptance: BDD100K detection mAP >= DEIMv2-S fine-tuned on BDD100K - 0.5 while also producing drivable area and
-lanes; DA mIoU >= 92; CULane F1 >= 79; MTSD top-1 >= the current `sign_classifier`. Those numbers come from the
-GPU run; nothing here is trained yet.
+lanes; DA mIoU >= 92; CULane F1 >= 79; MTSD top-1 >= the current `sign_classifier`. These targets require a full benchmark run.
 
 Verified on the CPU (`tests/test_sparc`): the geometry of the warp / lift / flip, the converters on mini dumps, the
 criterion on perfect predictions (near-zero loss) and its gating / vocabulary masking, a training run end to end

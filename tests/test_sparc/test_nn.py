@@ -191,7 +191,9 @@ def test_sparc_deploy_contract_and_ego_position():
     a = outs["agents"][0]
     assert (a[:, 2] > a[:, 0]).all() and (a[:, 4] >= 0).all() and (a[:, 4] <= 1).all() and (a[:, 5] < 8).all()
     e = outs["elements"][0]
-    assert (e[:, 5] < 2).all() and (e[:, 6] < 13).all() and (e[:, 7] <= 1).all() and (e[:, 8] == 0).all()  # n_sign = 1
+    assert (e[:, 5] < 2).all() and (e[:, 6] < 13).all() and (e[:, 7] <= 1).all()
+    assert (e[e[:, 5] == 1, 8] == 0).all()  # n_sign = 1
+    assert (e[e[:, 5] == 0, 8] == -1).all() and (e[e[:, 5] == 0, 9] == 0).all()
     assert set(outs["lane_meta"][0, :, 1].tolist()) <= {-3.0, -2.0, -1.0, 1.0, 2.0, 3.0}
     assert outs["lane_pts"][..., 0].abs().max() < 16.0
     # x_ego / y_ego is the box centre (pixel-edge coordinates) back-projected at the predicted depth

@@ -58,7 +58,7 @@ DA_CLASSES = ("background", "direct", "alternative")
 LANE_MASK_CLASSES = ("background", "marking")
 BEV_HW = (240, 160)  # 48 m forward x 32 m lateral at 0.2 m
 BEV_RES_M = 0.2
-LICENCES = ("bsd", "research", "own")
+LICENCES = ("bsd", "research", "own", "CC-BY-SA-4.0")
 DEPTH_SOURCES = ("none", "stereo", "lidar", "pseudo")
 CALIBS = ("measured", "nominal")
 
@@ -298,7 +298,9 @@ class Sample:
 
     # ------------------------------------------------------------------ I/O
     def save(self, path: str | Path) -> Path:
-        path = Path(path).with_suffix(".npz")
+        path = Path(path)
+        if path.suffix != ".npz":
+            path = Path(str(path) + ".npz")
         path.parent.mkdir(parents=True, exist_ok=True)
         lanes = self.lanes
         lane_pts = np.concatenate([l.points for l in lanes]) if lanes else np.zeros((0, 2), np.float32)

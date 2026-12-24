@@ -65,7 +65,7 @@ SOURCES: Dict[str, Spec] = {
     "zod": Spec(("single_frames",), 0.20, 4),
     "lisa_tl": Spec(("Annotations",), 0.01, 5),
     "bosch_tl": Spec(("train.yaml",), 0.02, 5),
-    "tt100k": Spec(("annotations_all.json", "annotations.json"), 0.04, 6),
+    "tt100k": Spec(("annotations_all.json", "annotations.json"), 0.04, 6, val=False),  # val is the public test split
     "nuimages": Spec(("v1.0-train",), 0.05, 7, siblings=("samples",)),
     "curvelanes": Spec(("train/labels", "valid/labels"), 0.05, 8),
     "dtld": Spec((), 0.02, 9, val=False, expand=1.0),
@@ -226,14 +226,57 @@ def _converter_hash(source: str) -> str:
     h = hashlib.sha1(Path(mod.__file__).read_bytes())
     for dep in ("base.py",):
         h.update((Path(mod.__file__).parent / dep).read_bytes())
-    h.update((Path(mod.__file__).parents[1] / "schema.py").read_bytes())
+    for dep in ("schema.py", "geometry.py", "virtual_camera.py", "raster.py", "vocab.py"):
+        h.update((Path(mod.__file__).parents[1] / dep).read_bytes())
     return h.hexdigest()[:12]
 
 
-def cache_key(found: Found, args: Sequence[str]) -> str:
-    items = [(p.name, p.stat().st_size) for parts in found.archives for p in parts] if not found.unpacked else [str(found.folder)]
-    blob = json.dumps({"items": items, "args": list(args), "code": _converter_hash(found.source)}, sort_keys=True)
-    return hashlib.sha1(blob.encode()).hexdigest()[:16]
+def _source_id(found: Found) -> str:
+    """Hash archives and uncompressed annotations. Avoid decoding loose image payloads."""
+    digest = hashlib.sha256()
+    paths = (sorted(found.folder.rglob("*")) if found.unpacked else
+             [p for parts in found.archives for p in parts])
+    for path in paths:
+        if not path.is_file():
+            continue
+        stat = path.stat()
+        digest.update(str(path.relative_to(found.folder)).encode() + b"\0")
+        digest.update(str(stat.st_size).encode() + b"\0")
+        if found.unpacked and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}:
+            digest.update(str(stat.st_mtime_ns).encode() + b"\0")
+        else:
+            with path.open("rb") as stream:
+                for block in iter(lambda: stream.read(4 << 20), b""):
+                    digest.update(block)
+    return digest.hexdigest()
+
+
+def cache_key(found: Found, args: Sequence[str], *, source_id=None, root=None) -> str:
+    # Existing absolute image symlinks are only portable to the same raw root.
+    blob = json.dumps({"content": source_id or _source_id(found), "args": list(args),
+                       "root": str(Path(root or found.folder).resolve()),
+                       "code": _converter_hash(found.source)}, sort_keys=True)
+    return hashlib.sha256(blob.encode()).hexdigest()[:20]
+
+
+def _valid_conversion(dst, key):
+    marker = dst / ".converted.json"
+    manifest = dst / "manifest.json"
+    if not marker.is_file() or not manifest.is_file():
+        return False
+    try:
+        if json.loads(marker.read_text()).get("key") != key:
+            return False
+        splits = json.loads(manifest.read_text())["splits"]
+        for name, count in splits.items():
+            folder = dst / name
+            if sum(1 for _ in (folder / "samples").glob("*.npz")) != count:
+                return False
+            if sum(1 for p in (folder / "images").iterdir() if p.is_file()) != count:
+                return False
+        return bool(splits)
+    except (ValueError, OSError, KeyError):
+        return False
 
 
 @dataclass
@@ -260,11 +303,17 @@ def prepare(datasets_dir: str | Path, work: str | Path, cache_dir: Optional[str 
     extra_args = extra_args or {}
     # ---- 1-2: unpack (sequential: disk accounting) and locate roots
     roots: Dict[str, Path] = {}
+    identities = {}
     for f in order:
         spec = SOURCES[f.source]
         dst = raw_dir / f.source
         marker = dst / ".unpacked.json"
-        recipe = {"items": [[p.name for p in parts] for parts in f.archives], "unpacked": f.unpacked}
+        identities[f.source] = _source_id(f)
+        recipe = {"content": identities[f.source], "unpacked": f.unpacked}
+        if dst.is_symlink() and (not f.unpacked or dst.resolve() != f.folder.resolve()):
+            dst.unlink()  # only the work directory link
+        if f.unpacked and dst.exists() and not dst.is_symlink():
+            raise FileExistsError(f"raw directory {dst} already exists. Use a fresh work directory for loose inputs.")
         if f.unpacked:
             if not dst.exists():
                 os.symlink(f.folder.resolve(), dst)  # reading through the mount: slower, but no copy
@@ -292,24 +341,31 @@ def prepare(datasets_dir: str | Path, work: str | Path, cache_dir: Optional[str 
     def one(source: str) -> Prepared:
         t0 = time.time()
         args = list(SOURCES[source].args) + list(extra_args.get(source, []))
-        key = cache_key(found[source], args)
+        key = cache_key(found[source], args, source_id=identities[source], root=roots[source])
         dst = conv_dir / source
         done = dst / ".converted.json"
         cached = Path(cache_dir) / f"{source}-{key}.tar" if cache_dir else None
         from_cache = False
-        if done.exists() and json.loads(done.read_text()).get("key") == key:
+        if _valid_conversion(dst, key):
             from_cache = True
         elif cached is not None and cached.exists():
             shutil.rmtree(dst, ignore_errors=True)
             conv_dir.mkdir(parents=True, exist_ok=True)
             _run(["tar", "-xf", str(cached), "-C", str(conv_dir)])
-            from_cache = True
-        else:
+            from_cache = _valid_conversion(dst, key)
+        if not from_cache:
             log = work / f"convert_{source}.log"
             log.unlink(missing_ok=True)
             _run([sys.executable, "-m", "sparc", "convert", source, "--", "--root", str(roots[source]), "--dst", str(dst),
                   "--overwrite", *args], log=log)
-            (dst / ".converted.json").write_text(json.dumps({"key": key}))
+            manifest_file = dst / "manifest.json"
+            manifest = json.loads(manifest_file.read_text())
+            manifest["input_digest"] = identities[source]
+            manifest["converter_digest"] = _converter_hash(source)
+            manifest_file.write_text(json.dumps(manifest, indent=1))
+            done.write_text(json.dumps({"key": key}))
+            if not _valid_conversion(dst, key):
+                raise ValueError(f"missing files or inconsistent split counts in {dst}")
             if cached is not None:
                 cached.parent.mkdir(parents=True, exist_ok=True)
                 part = cached.with_suffix(".tar.part")
